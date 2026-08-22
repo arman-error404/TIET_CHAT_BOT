@@ -36,6 +36,7 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
     agent_task = None
     tts_send_task = None
     tts_recv_task = None
+    current_language = "en-IN"   # updated dynamically from STT auto-detection
 
     try:
         # ── 1. Open Sarvam STT realtime streaming connection ──
@@ -84,10 +85,29 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                             if hasattr(event, "data")
                             else str(event)
                         )
+
+                        # Extract detected language from STT (if auto-detected)
+                        detected_lang = getattr(event, "language", None)
+                        if detected_lang and detected_lang != "unknown":
+                            nonlocal current_language
+                            if detected_lang != current_language:
+                                current_language = detected_lang
+                                # Reconfigure TTS for the detected language
+                                try:
+                                    await tts_ws.configure(
+                                        target_language_code=current_language,
+                                        speaker="shubh",
+                                        output_audio_codec="wav",
+                                        speech_sample_rate=22050,
+                                    )
+                                except Exception as e:
+                                    print(f"[TTS Reconfigure Error] {e}")
+
                         if transcript.strip():
                             await websocket.send_json({
                                 "type": "transcript",
                                 "text": transcript,
+                                "language_code": current_language,
                             })
 
                             # Cancel previous agent (user barge-in)
@@ -207,10 +227,16 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                     tts_recv_task = asyncio.create_task(handle_tts_recv())
                 elif data.get("type") == "tts":
                     # Direct TTS request (e.g. inactivity prompt)
+                    # Route through the same serialized queue to avoid races
                     text = data.get("text", "").strip()
                     if text and tts_ws:
-                        await tts_ws.convert(text)
-                        await tts_ws.flush()
+                        # Cancel any in-flight agent (barge-in)
+                        nonlocal agent_task
+                        if agent_task and not agent_task.done():
+                            agent_task.cancel()
+                        await agent_text_queue.put("RESET")
+                        await agent_text_queue.put(text)
+                        await agent_text_queue.put(None)
                 elif data.get("type") == "end_call":
                     break
 

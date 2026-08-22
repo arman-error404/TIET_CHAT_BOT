@@ -33,6 +33,7 @@ export default function CallOverlay({ isOpen, onClose }) {
 
   // Audio playback queue (sequential blobs from WebSocket)
   const audioPlaybackQueue = useRef([]);
+  const isPlayingAudioRef = useRef(false);
 
 
   // Auto-scroll transcript container to bottom
@@ -142,8 +143,6 @@ function startAudioCapture(stream, ws) {
 }
 
 // ── Audio playback queue (sequential, no overlap) ──
-let isPlayingAudio = false;
-
 function playAudioChunk(arrayBuffer) {
   const blob = new Blob([arrayBuffer], { type: "audio/wav" });
   const url = URL.createObjectURL(blob);
@@ -152,18 +151,18 @@ function playAudioChunk(arrayBuffer) {
   audioPlaybackQueue.current.push({ url, blob });
 
   // Start dequeuing if not already playing
-  if (!isPlayingAudio) {
+  if (!isPlayingAudioRef.current) {
     dequeueAndPlay();
   }
 }
 
 function dequeueAndPlay() {
   if (audioPlaybackQueue.current.length === 0) {
-    isPlayingAudio = false;
+    isPlayingAudioRef.current = false;
     return;
   }
 
-  isPlayingAudio = true;
+  isPlayingAudioRef.current = true;
   const item = audioPlaybackQueue.current.shift();
 
   const audio = new Audio(item.url);
@@ -234,6 +233,10 @@ const startCallSession = useCallback(async () => {
 
             case "transcript":
               // Final transcript — add user message
+              // Also store detected language for TTS
+              if (msg.language_code) {
+                detectedLanguageRef.current = msg.language_code;
+              }
               const userMsgId = crypto.randomUUID();
               setCallMessages((prev) => [
                 ...prev,
@@ -329,7 +332,7 @@ const startCallSession = useCallback(async () => {
       const item = audioPlaybackQueue.current.shift();
       URL.revokeObjectURL(item.url);
     }
-    isPlayingAudio = false;
+    isPlayingAudioRef.current = false;
 
     // Close AudioContext
     if (audioCtxRef.current) {
