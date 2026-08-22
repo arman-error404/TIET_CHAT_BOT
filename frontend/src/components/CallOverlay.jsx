@@ -74,8 +74,8 @@ export default function CallOverlay({ isOpen, onClose }) {
 
       const dataArray = new Uint8Array(analyser.frequencyBinCount);
       let silenceStart = null;
-      const SILENCE_THRESHOLD = 15;
-      const SILENCE_DURATION = 1800; // ms
+      const SILENCE_THRESHOLD = 25; // threshold means the average volume level below which we consider it silence
+      const SILENCE_DURATION = 800; // ms 
 
       const check = () => {
         if (!activeRef.current) return;
@@ -98,7 +98,7 @@ export default function CallOverlay({ isOpen, onClose }) {
         requestAnimationFrame(check);
       };
 
-      setTimeout(() => requestAnimationFrame(check), 600);
+      requestAnimationFrame(check);
     } catch (e) {
       console.error("Silence detection error:", e);
     }
