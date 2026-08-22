@@ -147,10 +147,6 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                             buffer = parts[-1]
                             break  # only split on the first matched separator
 
-                if buffer.strip():
-                    await tts_ws.convert(buffer.strip())
-                    await tts_ws.flush()
-
             except asyncio.CancelledError:
                 pass
             except Exception as e:
