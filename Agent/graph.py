@@ -127,6 +127,46 @@ class Agent():
 
         yield {"type": "done", "full_content": final_content, "tool_calls": tool_calls_log}
 
+    async def astream(self, query: str, **kwargs):
+        """
+        Async version of stream() — yields dict events asynchronously.
+
+        Yields:
+            dict: Same event types as stream().
+        """
+        import asyncio
+
+        tool_calls_log = []
+        final_content = ""
+
+        # LangGraph's astream events work with stream_mode="messages"
+        async for chunk, metadata in self.runnable.astream(
+            {"messages": [HumanMessage(content=query)]},
+            stream_mode="messages",
+            **kwargs,
+        ):
+            if isinstance(chunk, AIMessageChunk):
+                if hasattr(chunk, "tool_call_chunks") and chunk.tool_call_chunks:
+                    for tc in chunk.tool_call_chunks:
+                        if tc.get("name"):
+                            tool_calls_log.append({
+                                "name": tc["name"],
+                                "args": tc.get("args", ""),
+                            })
+                elif chunk.content:
+                    final_content += chunk.content
+                    yield {"type": "token", "content": chunk.content}
+                    # Yield control so TTS can start streaming earlier
+                    await asyncio.sleep(0)
+
+            elif isinstance(chunk, ToolMessage):
+                for tc in tool_calls_log:
+                    if tc["name"] == chunk.name and tc["args"] == "":
+                        tc["args"] = str(chunk.content)[:100]
+                yield {"type": "tool_call", "name": chunk.name, "args": str(chunk.content)[:100]}
+
+        yield {"type": "done", "full_content": final_content, "tool_calls": tool_calls_log}
+
     def inspect_graph(self):
         """
         Visualize the LangGraph graph structure.
