@@ -195,6 +195,12 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                     # Start TTS pipeline once the call begins
                     tts_send_task = asyncio.create_task(handle_tts_send())
                     tts_recv_task = asyncio.create_task(handle_tts_recv())
+                elif data.get("type") == "tts":
+                    # Direct TTS request (e.g. inactivity prompt)
+                    text = data.get("text", "").strip()
+                    if text and tts_ws:
+                        await tts_ws.convert(text)
+                        await tts_ws.flush()
                 elif data.get("type") == "end_call":
                     break
 
