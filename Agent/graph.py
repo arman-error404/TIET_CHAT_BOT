@@ -3,15 +3,8 @@ from dotenv import load_dotenv
 load_dotenv(override=True)
 
 def get_secret(key: str) -> str:
-    """Get a secret from env vars (local) or st.secrets (Streamlit Cloud)."""
-    val = os.getenv(key)
-    if val:
-        return val
-    try:
-        import streamlit as st
-        return st.secrets.get(key, "")
-    except Exception:
-        return ""
+    """Get a secret from the environment (loaded from .env or system env)."""
+    return os.getenv(key, "")
 from pydantic import BaseModel
 from typing import List, Annotated
 from langgraph.graph import StateGraph, END, START

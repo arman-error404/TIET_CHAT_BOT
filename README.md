@@ -35,12 +35,4 @@ Configure the required API keys in a `.env` file in the project root.
 
 The backend uses `OPENROUTER_API_KEY` for the language model and `SARVAM_API_KEY` for voice features.
 
-## Legacy Streamlit UI
 
-The current frontend is the Next.js application in `frontend/`.
-
-The older Streamlit interface remains available for local use:
-
-```bash
-uv run streamlit run app.py
-```
