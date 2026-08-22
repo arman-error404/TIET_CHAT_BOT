@@ -263,7 +263,8 @@ export default function CallOverlay({ isOpen, onClose }) {
 
           // Sentence-level TTS: collect sentences and fire TTS early
           const audioQueue = [];      // Queue of Audio objects to play sequentially
-          let ttsInFlight = 0;        // Number of TTS requests in flight
+          let ttsInFlight = 0;        // Number of queued or active TTS requests
+          let ttsChain = Promise.resolve(); // Preserves sentence generation order
           let streamDone = false;      // Agent stream finished
           let isPlaying = false;       // Currently playing audio
           let sentText = "";           // Text already sent to TTS
@@ -298,39 +299,47 @@ export default function CallOverlay({ isOpen, onClose }) {
             audio.play().catch(() => playNext());
           };
 
-          // Helper: send a chunk of text to TTS
-          const fireTTS = async (text) => {
+          // Helper: send a chunk of text to TTS in strict sentence order.
+          // Requests are chained so a slower earlier sentence can never be
+          // overtaken by a later sentence in audioQueue.
+          const fireTTS = (text) => {
             const clean = cleanForTTS(text);
             if (!clean || clean.length < 2) return;
 
             ttsInFlight++;
-            try {
-              const ttsResp = await fetch(`${API_URL}/api/tts`, {
-                method: "POST",
-                headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({
-                  text: clean,
-                  language_code: detectedLanguageRef.current || "en-IN",
-                  speaker: "shubh",
-                  model: "bulbul:v3",
-                }),
-              });
-              const ttsData = await ttsResp.json();
-              if (ttsData.audio_base64 && activeRef.current) {
-                const audioSrc = `data:audio/wav;base64,${ttsData.audio_base64}`;
-                const audio = new Audio(audioSrc);
-                audioQueue.push(audio);
-                if (!isPlaying) playNext();
+            const request = ttsChain.then(async () => {
+              try {
+                const ttsResp = await fetch(`${API_URL}/api/tts`, {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    text: clean,
+                    language_code: detectedLanguageRef.current || "en-IN",
+                    speaker: "shubh",
+                    model: "bulbul:v3",
+                  }),
+                });
+                const ttsData = await ttsResp.json();
+                if (ttsData.audio_base64 && activeRef.current) {
+                  const audioSrc = `data:audio/wav;base64,${ttsData.audio_base64}`;
+                  const audio = new Audio(audioSrc);
+                  audioQueue.push(audio);
+                  if (!isPlaying) playNext();
+                }
+              } catch (err) {
+                console.error("[Sentence TTS Error]", err);
+              } finally {
+                ttsInFlight--;
+                // Check if everything is done
+                if (streamDone && ttsInFlight === 0 && !isPlaying && audioQueue.length === 0) {
+                  if (activeRef.current) startListening();
+                }
               }
-            } catch (err) {
-              console.error("[Sentence TTS Error]", err);
-            } finally {
-              ttsInFlight--;
-              // Check if everything is done
-              if (streamDone && ttsInFlight === 0 && !isPlaying && audioQueue.length === 0) {
-                if (activeRef.current) startListening();
-              }
-            }
+            });
+
+            // Keep the chain alive even if a future implementation throws
+            // outside the request handler.
+            ttsChain = request.catch(() => {});
           };
 
           // Helper: check for complete sentences and fire TTS
