@@ -89,7 +89,15 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                                 "type": "transcript",
                                 "text": transcript,
                             })
+
+                            # Cancel previous agent (user barge-in)
                             nonlocal agent_task
+                            if agent_task and not agent_task.done():
+                                agent_task.cancel()
+
+                            # Signal TTS handler to discard old response
+                            await agent_text_queue.put("RESET")
+
                             agent_task = asyncio.create_task(
                                 run_agent(transcript)
                             )
@@ -130,6 +138,12 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
             try:
                 while True:
                     token = await agent_text_queue.get()
+
+                    # Barge-in: user interrupted — discard current buffer
+                    if token == "RESET":
+                        buffer = ""
+                        continue
+
                     if token is None:
                         if buffer.strip():
                             await tts_ws.convert(buffer.strip())
