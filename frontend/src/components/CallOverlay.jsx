@@ -23,7 +23,6 @@ export default function CallOverlay({ isOpen, onClose }) {
   const audioCtxRef = useRef(null);               // AudioContext for mic capture
   const processorRef = useRef(null);              // ScriptProcessor for raw PCM
   const micStreamRef = useRef(null);              // Mic stream
-  const audioRef = useRef(null);                  // Current playback audio element
   const activeRef = useRef(false);
   const threadIdRef = useRef(crypto.randomUUID());
   const durationTimerRef = useRef(null);
@@ -31,9 +30,12 @@ export default function CallOverlay({ isOpen, onClose }) {
   const detectedLanguageRef = useRef("en-IN");
   const messagesEndRef = useRef(null);
 
-  // Audio playback queue (sequential blobs from WebSocket)
+  // Audio playback queue (sequential decoded audio buffers, gapless playback via Web Audio API)
   const audioPlaybackQueue = useRef([]);
   const isPlayingAudioRef = useRef(false);
+  const playbackSourceRef = useRef(null);         // Current AudioBufferSourceNode
+  const playbackStartTimeRef = useRef(0);          // When current playback started (context time)
+  const playbackCtxRef = useRef(null);              // Shared AudioContext for playback
 
 
   // Auto-scroll transcript container to bottom
@@ -142,47 +144,80 @@ function startAudioCapture(stream, ws) {
   processor.connect(audioCtx.destination);
 }
 
-// ── Audio playback queue (sequential, no overlap) ──
+// ── Audio playback queue (gapless via Web Audio API) ──
 function playAudioChunk(arrayBuffer) {
-  const blob = new Blob([arrayBuffer], { type: "audio/wav" });
-  const url = URL.createObjectURL(blob);
-
-  // Push onto queue
-  audioPlaybackQueue.current.push({ url, blob });
-
-  // Start dequeuing if not already playing
+  // Push raw bytes into queue (decoding happens during playback to avoid decode contention)
+  audioPlaybackQueue.current.push(arrayBuffer);
   if (!isPlayingAudioRef.current) {
     dequeueAndPlay();
   }
 }
 
-function dequeueAndPlay() {
+async function dequeueAndPlay() {
   if (audioPlaybackQueue.current.length === 0) {
     isPlayingAudioRef.current = false;
     return;
   }
 
   isPlayingAudioRef.current = true;
-  const item = audioPlaybackQueue.current.shift();
-
-  const audio = new Audio(item.url);
-  audioRef.current = audio;
   setCallState("speaking");
 
-  audio.onended = () => {
-    URL.revokeObjectURL(item.url);
-    dequeueAndPlay();
-  };
+  // Lazily create a shared AudioContext for playback output
+  if (!playbackCtxRef.current) {
+    playbackCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
+    playbackStartTimeRef.current = playbackCtxRef.current.currentTime;
+  }
+  const ctx = playbackCtxRef.current;
 
-  audio.onerror = () => {
-    URL.revokeObjectURL(item.url);
-    dequeueAndPlay();
-  };
+  // Draining all queued buffers in one batch to avoid gaps
+  const buffers = [];
+  while (audioPlaybackQueue.current.length > 0) {
+    const raw = audioPlaybackQueue.current.shift();
+    try {
+      const decoded = await ctx.decodeAudioData(raw.slice(0));
+      buffers.push(decoded);
+    } catch (e) {
+      console.warn("[Playback] Failed to decode audio chunk:", e);
+    }
+  }
 
-  audio.play().catch(() => {
-    URL.revokeObjectURL(item.url);
-    dequeueAndPlay();
-  });
+  // Schedule all decoded buffers sequentially without gaps
+  let scheduleTime = ctx.currentTime;
+  // If a source is currently playing, start after it finishes
+  if (playbackSourceRef.current) {
+    scheduleTime = Math.max(scheduleTime, playbackStartTimeRef.current);
+  }
+
+  for (const buffer of buffers) {
+    const source = ctx.createBufferSource();
+    source.buffer = buffer;
+    source.connect(ctx.destination);
+    source.start(scheduleTime);
+    scheduleTime += buffer.duration;
+    playbackSourceRef.current = source;
+    playbackStartTimeRef.current = scheduleTime;
+  }
+
+  // Important: update state when the *last* chunk finishes
+  const lastBuffer = buffers[buffers.length - 1];
+  if (lastBuffer) {
+    const finishTime = (scheduleTime - ctx.currentTime) * 1000;
+    setTimeout(() => {
+      playbackSourceRef.current = null;
+      // Check if more chunks arrived while we were playing
+      if (audioPlaybackQueue.current.length > 0) {
+        dequeueAndPlay();
+      } else {
+        isPlayingAudioRef.current = false;
+      }
+    }, finishTime + 50);
+  } else {
+    // No valid buffers decoded — try again
+    isPlayingAudioRef.current = false;
+    if (audioPlaybackQueue.current.length > 0) {
+      dequeueAndPlay();
+    }
+  }
 }
 
 // ── Start WebSocket Call (replaces old startListening) ──
@@ -323,16 +358,18 @@ const startCallSession = useCallback(async () => {
     }
 
     // Stop audio playback & clear queue
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current = null;
+    if (playbackSourceRef.current) {
+      try { playbackSourceRef.current.stop(); } catch (_) {}
+      playbackSourceRef.current = null;
     }
-    // Revoke all queued blob URLs
-    while (audioPlaybackQueue.current.length > 0) {
-      const item = audioPlaybackQueue.current.shift();
-      URL.revokeObjectURL(item.url);
-    }
+    audioPlaybackQueue.current.length = 0;
     isPlayingAudioRef.current = false;
+
+    // Close Playback AudioContext (separate from mic capture context)
+    if (playbackCtxRef.current) {
+      playbackCtxRef.current.close();
+      playbackCtxRef.current = null;
+    }
 
     // Close AudioContext
     if (audioCtxRef.current) {

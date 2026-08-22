@@ -57,7 +57,7 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
         )
         await tts_ws.start_listening()
         await tts_ws.configure(
-            language_code="en-IN",
+            target_language_code="en-IN",
             speaker="shubh",
             output_audio_codec="wav",
             speech_sample_rate=22050,
@@ -95,7 +95,7 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                                 # Reconfigure TTS for the detected language
                                 try:
                                     await tts_ws.configure(
-                                        language_code=current_language,
+                                        target_language_code=current_language,
                                         speaker="shubh",
                                         output_audio_codec="wav",
                                         speech_sample_rate=22050,
