@@ -114,10 +114,13 @@ const sendTextToBackendTTS = useCallback((text, lang) => {
 
 // ── Start raw PCM audio capture → WebSocket ──
 function startAudioCapture(stream, ws) {
-  const audioCtx = new (window.AudioContext || window.webkitAudioContext)({
-    sampleRate: 16000,
-  });
+  // Use default AudioContext sample rate (browser picks its native rate).
+  // We'll resample to 16 kHz ourselves rather than trusting the hint.
+  const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
   audioCtxRef.current = audioCtx;
+  const inputSampleRate = audioCtx.sampleRate;
+  const targetSampleRate = 16000;
+  const resampleRatio = targetSampleRate / inputSampleRate;
 
   const source = audioCtx.createMediaStreamSource(stream);
   const gainNode = audioCtx.createGain();
@@ -130,13 +133,37 @@ function startAudioCapture(stream, ws) {
   const processor = audioCtx.createScriptProcessor(bufferSize, 1, 1);
   processorRef.current = processor;
 
+  // Accumulate samples for resampling (linear interpolation)
+  let accumBuffer = [];
+
   processor.onaudioprocess = (e) => {
     if (ws.readyState !== WebSocket.OPEN) return;
 
     const inputData = e.inputBuffer.getChannelData(0);
-    const pcm16Bytes = float32ToPcm16(inputData);
+    accumBuffer.push(...inputData);
 
-    // Send raw PCM16 audio to backend
+    // Resample accumulated samples to 16 kHz using linear interpolation
+    const totalSamples = accumBuffer.length;
+    const outputLen = Math.floor(totalSamples * resampleRatio);
+    if (outputLen < 1) return; // not enough samples yet
+
+    const output = new Float32Array(outputLen);
+    for (let i = 0; i < outputLen; i++) {
+      const srcIdx = i / resampleRatio;
+      const idxLow = Math.floor(srcIdx);
+      const frac = srcIdx - idxLow;
+      if (idxLow + 1 < totalSamples) {
+        output[i] = accumBuffer[idxLow] + frac * (accumBuffer[idxLow + 1] - accumBuffer[idxLow]);
+      } else {
+        output[i] = accumBuffer[idxLow] || 0;
+      }
+    }
+
+    // Keep any leftover samples for next callback
+    const consumed = Math.floor(outputLen / resampleRatio);
+    accumBuffer = accumBuffer.slice(consumed);
+
+    const pcm16Bytes = float32ToPcm16(output);
     ws.send(pcm16Bytes);
   };
 
