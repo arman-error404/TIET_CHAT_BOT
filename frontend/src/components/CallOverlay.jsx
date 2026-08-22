@@ -23,7 +23,6 @@ export default function CallOverlay({ isOpen, onClose }) {
   const audioCtxRef = useRef(null);               // AudioContext for mic capture
   const processorRef = useRef(null);              // ScriptProcessor for raw PCM
   const micStreamRef = useRef(null);              // Mic stream
-  const gainNodeRef = useRef(null);               // Gain node
   const audioRef = useRef(null);                  // Current playback audio element
   const activeRef = useRef(false);
   const threadIdRef = useRef(crypto.randomUUID());
@@ -32,9 +31,8 @@ export default function CallOverlay({ isOpen, onClose }) {
   const detectedLanguageRef = useRef("en-IN");
   const messagesEndRef = useRef(null);
 
-  // Audio playback queue (receives binary chunks from WebSocket)
+  // Audio playback queue (sequential blobs from WebSocket)
   const audioPlaybackQueue = useRef([]);
-  const isPlayingRef = useRef(false);
 
 
   // Auto-scroll transcript container to bottom
@@ -143,26 +141,48 @@ function startAudioCapture(stream, ws) {
   processor.connect(audioCtx.destination);
 }
 
-// ── Play audio chunks as they arrive ──
+// ── Audio playback queue (sequential, no overlap) ──
+let isPlayingAudio = false;
+
 function playAudioChunk(arrayBuffer) {
   const blob = new Blob([arrayBuffer], { type: "audio/wav" });
   const url = URL.createObjectURL(blob);
-  const audio = new Audio(url);
+
+  // Push onto queue
+  audioPlaybackQueue.current.push({ url, blob });
+
+  // Start dequeuing if not already playing
+  if (!isPlayingAudio) {
+    dequeueAndPlay();
+  }
+}
+
+function dequeueAndPlay() {
+  if (audioPlaybackQueue.current.length === 0) {
+    isPlayingAudio = false;
+    return;
+  }
+
+  isPlayingAudio = true;
+  const item = audioPlaybackQueue.current.shift();
+
+  const audio = new Audio(item.url);
   audioRef.current = audio;
   setCallState("speaking");
 
   audio.onended = () => {
-    URL.revokeObjectURL(url);
-    setCallState("listening");
+    URL.revokeObjectURL(item.url);
+    dequeueAndPlay();
   };
+
   audio.onerror = () => {
-    URL.revokeObjectURL(url);
-    setCallState("listening");
+    URL.revokeObjectURL(item.url);
+    dequeueAndPlay();
   };
 
   audio.play().catch(() => {
-    URL.revokeObjectURL(url);
-    setCallState("listening");
+    URL.revokeObjectURL(item.url);
+    dequeueAndPlay();
   });
 }
 
@@ -299,11 +319,17 @@ const startCallSession = useCallback(async () => {
       micStreamRef.current = null;
     }
 
-    // Stop audio playback
+    // Stop audio playback & clear queue
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current = null;
     }
+    // Revoke all queued blob URLs
+    while (audioPlaybackQueue.current.length > 0) {
+      const item = audioPlaybackQueue.current.shift();
+      URL.revokeObjectURL(item.url);
+    }
+    isPlayingAudio = false;
 
     // Close AudioContext
     if (audioCtxRef.current) {
