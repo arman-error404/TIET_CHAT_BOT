@@ -10,6 +10,8 @@ import asyncio
 import json
 import base64
 import os
+import socket
+import traceback
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sarvamai import AsyncSarvamAI
@@ -32,6 +34,8 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
 
     stt_ws = None
     tts_ws = None
+    stt_connection = None
+    tts_connection = None
     stt_task = None
     agent_task = None
     tts_send_task = None
@@ -40,28 +44,68 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
 
     try:
         # ── 1. Open Sarvam STT realtime streaming connection ──
-        stt_ws = await sarvam_client.speech_to_text_realtime_streaming.connect(
-            language_code="auto",
-            model="saaras:v3-realtime",
-            stream_type="fast",       # lowest latency
-            mode="transcribe",
-            encoding="linear16",      # PCM16 signed 16-bit
-            sample_rate="16000",
-            endpointing="vad",        # Sarvam handles VAD
-        )
-        await stt_ws.start_listening()
+        print("[VOICE] Connecting to Sarvam STT...")
+        try:
+            await asyncio.wait_for(
+                asyncio.get_running_loop().getaddrinfo(
+                    "api.sarvam.ai",
+                    443,
+                    type=socket.SOCK_STREAM,
+                ),
+                timeout=5,
+            )
+            print("[VOICE] Sarvam hostname resolved")
+        except Exception as exc:
+            print(f"[VOICE] Sarvam DNS preflight failed: {exc!r}")
+            raise
+
+        stt_error = None
+        for attempt in range(1, 4):
+            try:
+                stt_connection = sarvam_client.speech_to_text_realtime_streaming.connect(
+                    language_code="auto",
+                    model="saaras:v3-realtime",
+                    stream_type="fast",       # lowest latency
+                    mode="transcribe",
+                    encoding="linear16",      # PCM16 signed 16-bit
+                    sample_rate="16000",
+                    endpointing="vad",        # Sarvam handles VAD
+                )
+                stt_ws = await asyncio.wait_for(
+                    stt_connection.__aenter__(),
+                    timeout=15,
+                )
+                break
+            except Exception as exc:
+                stt_error = exc
+                print(f"[VOICE] Sarvam STT attempt {attempt}/3 failed: {exc!r}")
+                if stt_connection:
+                    try:
+                        await stt_connection.__aexit__(None, None, None)
+                    except Exception:
+                        pass
+                    stt_connection = None
+                if attempt < 3:
+                    await asyncio.sleep(2 ** (attempt - 1))
+        if stt_ws is None:
+            raise stt_error
+        print("[VOICE] Sarvam STT connected")
 
         # ── 2. Open Sarvam TTS streaming connection ──
-        tts_ws = await sarvam_client.text_to_speech_streaming.connect(
+        print("[VOICE] Connecting to Sarvam TTS...")
+        tts_connection = sarvam_client.text_to_speech_streaming.connect(
             model="bulbul:v3",
         )
-        await tts_ws.start_listening()
+        tts_ws = await tts_connection.__aenter__()
         await tts_ws.configure(
             target_language_code="en-IN",
             speaker="shubh",
             output_audio_codec="wav",
             speech_sample_rate=22050,
         )
+        print("[VOICE] Sarvam TTS connected and configured")
+        await websocket.send_json({"type": "voice_ready"})
+        print("[VOICE] Browser marked ready")
 
         # ── Queues ──
         agent_text_queue: asyncio.Queue = asyncio.Queue()   # agent tokens → TTS sender
@@ -231,7 +275,6 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                     text = data.get("text", "").strip()
                     if text and tts_ws:
                         # Cancel any in-flight agent (barge-in)
-                        nonlocal agent_task
                         if agent_task and not agent_task.done():
                             agent_task.cancel()
                         await agent_text_queue.put("RESET")
@@ -243,15 +286,23 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
     except WebSocketDisconnect:
         print("[Voice Pipeline] Client disconnected")
     except Exception as e:
-        print(f"[Voice Pipeline Error] {e}")
+        print(f"[Voice Pipeline Error] {e!r}")
+        traceback.print_exc()
+        try:
+            await websocket.send_json({
+                "type": "voice_error",
+                "message": "Could not connect to the voice service. Please try again.",
+            })
+        except Exception:
+            pass
     finally:
         # Cancel all tasks
         for t in filter(None, [stt_task, agent_task, tts_send_task, tts_recv_task]):
             t.cancel()
-        # Close websockets
-        for ws in (stt_ws, tts_ws):
-            if ws:
+        # Exit SDK-managed async connections.
+        for connection in (stt_connection, tts_connection):
+            if connection:
                 try:
-                    await ws.close()
+                    await connection.__aexit__(None, None, None)
                 except Exception:
                     pass

@@ -15,6 +15,7 @@ const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
  */
 export default function CallOverlay({ isOpen, onClose }) {
   const [callState, setCallState] = useState("connecting");
+  const [connectionError, setConnectionError] = useState("");
   // "connecting" | "listening" | "processing" | "thinking" | "speaking"
 
   const [callMessages, setCallMessages] = useState([]);
@@ -34,6 +35,8 @@ export default function CallOverlay({ isOpen, onClose }) {
   const audioPlaybackQueue = useRef([]);
   const isPlayingAudioRef = useRef(false);
   const playbackSourceRef = useRef(null);         // Current AudioBufferSourceNode
+  const playbackSourcesRef = useRef(new Set());  // All scheduled sources
+  const playbackGenerationRef = useRef(0);        // Invalidates old finish timers
   const playbackStartTimeRef = useRef(0);          // When current playback started (context time)
   const playbackCtxRef = useRef(null);              // Shared AudioContext for playback
 
@@ -48,6 +51,7 @@ export default function CallOverlay({ isOpen, onClose }) {
     if (isOpen) {
       setCallDuration(0);
       setCallMessages([]);
+      setConnectionError("");
       detectedLanguageRef.current = "en-IN";
       durationTimerRef.current = setInterval(() => {
         setCallDuration((d) => d + 1);
@@ -180,7 +184,7 @@ function playAudioChunk(arrayBuffer) {
   }
 }
 
-async function dequeueAndPlay() {
+  async function dequeueAndPlay() {
   if (audioPlaybackQueue.current.length === 0) {
     isPlayingAudioRef.current = false;
     return;
@@ -188,6 +192,7 @@ async function dequeueAndPlay() {
 
   isPlayingAudioRef.current = true;
   setCallState("speaking");
+  const playbackGeneration = playbackGenerationRef.current;
 
   // Lazily create a shared AudioContext for playback output
   if (!playbackCtxRef.current) {
@@ -219,6 +224,8 @@ async function dequeueAndPlay() {
     const source = ctx.createBufferSource();
     source.buffer = buffer;
     source.connect(ctx.destination);
+    playbackSourcesRef.current.add(source);
+    source.onended = () => playbackSourcesRef.current.delete(source);
     source.start(scheduleTime);
     scheduleTime += buffer.duration;
     playbackSourceRef.current = source;
@@ -230,6 +237,7 @@ async function dequeueAndPlay() {
   if (lastBuffer) {
     const finishTime = (scheduleTime - ctx.currentTime) * 1000;
     setTimeout(() => {
+      if (playbackGeneration !== playbackGenerationRef.current) return;
       playbackSourceRef.current = null;
       // Check if more chunks arrived while we were playing
       if (audioPlaybackQueue.current.length > 0) {
@@ -245,6 +253,20 @@ async function dequeueAndPlay() {
       dequeueAndPlay();
     }
   }
+}
+
+// Stop speech immediately when the user starts talking and discard buffered audio.
+function stopPlaybackForBargeIn() {
+  playbackGenerationRef.current += 1;
+  audioPlaybackQueue.current.length = 0;
+  for (const source of playbackSourcesRef.current) {
+    try { source.stop(); } catch (_) {}
+    try { source.disconnect(); } catch (_) {}
+  }
+  playbackSourcesRef.current.clear();
+  playbackSourceRef.current = null;
+  playbackStartTimeRef.current = 0;
+  isPlayingAudioRef.current = false;
 }
 
 // ── Start WebSocket Call (replaces old startListening) ──
@@ -275,7 +297,7 @@ const startCallSession = useCallback(async () => {
     let assistantMsgId = null;
 
     ws.onopen = () => {
-      setCallState("listening");
+      setCallState("connecting");
       ws.send(JSON.stringify({ type: "start_call" }));
       startAudioCapture(stream, ws);
     };
@@ -289,6 +311,22 @@ const startCallSession = useCallback(async () => {
         try {
           const msg = JSON.parse(event.data);
           switch (msg.type) {
+            case "voice_ready":
+              setCallState("listening");
+              break;
+
+            case "voice_error":
+              console.error("Voice service error:", msg.message);
+              setConnectionError(msg.message || "Unable to connect to the voice service.");
+              setCallState("error");
+              activeRef.current = false;
+              clearTimeout(inactivityTimerRef.current);
+              if (micStreamRef.current) {
+                micStreamRef.current.getTracks().forEach((track) => track.stop());
+                micStreamRef.current = null;
+              }
+              break;
+
             case "partial_transcript":
               // Optionally show partial transcript in UI
               break;
@@ -314,11 +352,13 @@ const startCallSession = useCallback(async () => {
               break;
 
             case "vad_speech_start":
+              stopPlaybackForBargeIn();
               setCallState("listening");
               break;
 
             case "vad_speech_end":
-              // Sarvam detected end of speech — will send transcript soon
+            case "speech_end":
+              // Sarvam detected end of speech and is preparing the final transcript
               setCallState("processing");
               break;
           }
@@ -385,12 +425,7 @@ const startCallSession = useCallback(async () => {
     }
 
     // Stop audio playback & clear queue
-    if (playbackSourceRef.current) {
-      try { playbackSourceRef.current.stop(); } catch (_) {}
-      playbackSourceRef.current = null;
-    }
-    audioPlaybackQueue.current.length = 0;
-    isPlayingAudioRef.current = false;
+    stopPlaybackForBargeIn();
 
     // Close Playback AudioContext (separate from mic capture context)
     if (playbackCtxRef.current) {
@@ -447,6 +482,7 @@ const startCallSession = useCallback(async () => {
             {/* Current Dynamic Status */}
             <div className="call-status-text">
               {callState === "connecting" && "Connecting..."}
+              {callState === "error" && `❌ ${connectionError}`}
               {callState === "listening" && "🎤 Listening... speak freely"}
               {callState === "processing" && "⏳ Transcribing audio..."}
               {callState === "thinking" && "💭 Scout is thinking..."}
