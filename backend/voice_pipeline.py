@@ -11,7 +11,9 @@ import json
 import base64
 import os
 import socket
+import struct
 import traceback
+import uuid
 
 from fastapi import WebSocket, WebSocketDisconnect
 from sarvamai import AsyncSarvamAI
@@ -21,6 +23,21 @@ from sarvamai.types.audio_output import AudioOutput
 # ── Config ──
 SARVAM_API_KEY = os.getenv("SARVAM_API_KEY", "")
 sarvam_client = AsyncSarvamAI(api_subscription_key=SARVAM_API_KEY)
+
+
+def pcm16_to_wav(pcm_audio: bytes, sample_rate: int = 22050) -> bytes:
+    """Wrap mono PCM16 bytes as a complete WAV file for browser decoding."""
+    data_size = len(pcm_audio)
+    byte_rate = sample_rate * 2
+    return b"".join((
+        b"RIFF",
+        struct.pack("<I", 36 + data_size),
+        b"WAVEfmt ",
+        struct.pack("<IHHIIHH", 16, 1, 1, sample_rate, byte_rate, 2, 16),
+        b"data",
+        struct.pack("<I", data_size),
+        pcm_audio,
+    ))
 
 
 async def voice_pipeline(websocket: WebSocket, voice_agent):
@@ -41,6 +58,7 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
     tts_send_task = None
     tts_recv_task = None
     current_language = "en-IN"   # updated dynamically from STT auto-detection
+    thread_id = str(uuid.uuid4())
 
     try:
         # ── 1. Open Sarvam STT realtime streaming connection ──
@@ -95,6 +113,7 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
         print("[VOICE] Connecting to Sarvam TTS...")
         tts_connection = sarvam_client.text_to_speech_streaming.connect(
             model="bulbul:v3",
+            send_completion_event="true",
         )
         tts_ws = await tts_connection.__aenter__()
         await tts_ws.configure(
@@ -120,15 +139,11 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                     if event_type == "RealtimeTranscriptPartial":
                         await websocket.send_json({
                             "type": "partial_transcript",
-                            "text": event.data.transcript if hasattr(event, "data") else str(event),
+                            "text": getattr(event, "text", ""),
                         })
 
                     elif event_type == "RealtimeTranscriptFinal":
-                        transcript = (
-                            event.data.transcript
-                            if hasattr(event, "data")
-                            else str(event)
-                        )
+                        transcript = getattr(event, "text", "").strip()
 
                         # Extract detected language from STT (if auto-detected)
                         detected_lang = getattr(event, "language", None)
@@ -184,10 +199,22 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
         async def run_agent(text: str):
             """Run the LangGraph agent and push text tokens to the TTS queue."""
             try:
-                async for event in voice_agent.astream(text):
+                async for event in voice_agent.astream(
+                    text,
+                    config={"configurable": {"thread_id": thread_id}},
+                ):
                     if event.get("type") == "token":
-                        await agent_text_queue.put(event["content"])
+                        content = event["content"]
+                        await websocket.send_json({
+                            "type": "agent_token",
+                            "content": content,
+                        })
+                        await agent_text_queue.put(content)
                     elif event.get("type") == "done":
+                        await websocket.send_json({
+                            "type": "agent_done",
+                            "full_content": event.get("full_content", ""),
+                        })
                         await agent_text_queue.put(None)  # signal end
             except asyncio.CancelledError:
                 pass
@@ -211,8 +238,9 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                     if token is None:
                         if buffer.strip():
                             await tts_ws.convert(buffer.strip())
+                            buffer = ""
                         await tts_ws.flush()
-                        break
+                        continue
 
                     buffer += token
                     # Split on common sentence boundaries
@@ -237,10 +265,13 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
                 while True:
                     tts_event = await tts_ws.recv()
                     if isinstance(tts_event, AudioOutput):
-                        audio_bytes = base64.b64decode(tts_event.data.audio)
-                        await websocket.send_bytes(audio_bytes)
+                        audio_chunk = base64.b64decode(tts_event.data.audio)
+                        if audio_chunk.startswith(b"RIFF"):
+                            audio_chunk = audio_chunk[44:]
+                        if audio_chunk:
+                            await websocket.send_bytes(pcm16_to_wav(audio_chunk))
                     elif type(tts_event).__name__ == "EventResponse":
-                        pass  # audio generated event — continue
+                        pass
                     elif type(tts_event).__name__ == "ErrorResponse":
                         print(f"[TTS Error Response] {tts_event}")
                     # Non-audio events are silently ignored
@@ -266,6 +297,9 @@ async def voice_pipeline(websocket: WebSocket, voice_agent):
             elif "text" in message:
                 data = json.loads(message["text"])
                 if data.get("type") == "start_call":
+                    client_thread_id = data.get("thread_id")
+                    if isinstance(client_thread_id, str) and client_thread_id.strip():
+                        thread_id = client_thread_id
                     # Start TTS pipeline once the call begins
                     tts_send_task = asyncio.create_task(handle_tts_send())
                     tts_recv_task = asyncio.create_task(handle_tts_recv())

@@ -37,6 +37,7 @@ export default function CallOverlay({ isOpen, onClose }) {
   const playbackSourceRef = useRef(null);         // Current AudioBufferSourceNode
   const playbackSourcesRef = useRef(new Set());  // All scheduled sources
   const playbackGenerationRef = useRef(0);        // Invalidates old finish timers
+  const playbackDecodeChainRef = useRef(Promise.resolve()); // Preserves audio chunk order
   const playbackStartTimeRef = useRef(0);          // When current playback started (context time)
   const playbackCtxRef = useRef(null);              // Shared AudioContext for playback
 
@@ -177,88 +178,48 @@ function startAudioCapture(stream, ws) {
 
 // ── Audio playback queue (gapless via Web Audio API) ──
 function playAudioChunk(arrayBuffer) {
-  // Push raw bytes into queue (decoding happens during playback to avoid decode contention)
-  audioPlaybackQueue.current.push(arrayBuffer);
-  if (!isPlayingAudioRef.current) {
-    dequeueAndPlay();
-  }
-}
-
-  async function dequeueAndPlay() {
-  if (audioPlaybackQueue.current.length === 0) {
-    isPlayingAudioRef.current = false;
-    return;
-  }
-
-  isPlayingAudioRef.current = true;
-  setCallState("speaking");
   const playbackGeneration = playbackGenerationRef.current;
-
-  // Lazily create a shared AudioContext for playback output
   if (!playbackCtxRef.current) {
     playbackCtxRef.current = new (window.AudioContext || window.webkitAudioContext)();
     playbackStartTimeRef.current = playbackCtxRef.current.currentTime;
   }
   const ctx = playbackCtxRef.current;
 
-  // Draining all queued buffers in one batch to avoid gaps
-  const buffers = [];
-  while (audioPlaybackQueue.current.length > 0) {
-    const raw = audioPlaybackQueue.current.shift();
+  playbackDecodeChainRef.current = playbackDecodeChainRef.current.then(async () => {
+    if (playbackGeneration !== playbackGenerationRef.current) return;
     try {
-      const decoded = await ctx.decodeAudioData(raw.slice(0));
-      buffers.push(decoded);
+      const buffer = await ctx.decodeAudioData(arrayBuffer.slice(0));
+      if (playbackGeneration !== playbackGenerationRef.current) return;
+
+      isPlayingAudioRef.current = true;
+      setCallState("speaking");
+      const scheduleTime = Math.max(ctx.currentTime + 0.02, playbackStartTimeRef.current);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      playbackSourcesRef.current.add(source);
+      playbackStartTimeRef.current = scheduleTime + buffer.duration;
+      playbackSourceRef.current = source;
+      source.onended = () => {
+        playbackSourcesRef.current.delete(source);
+        if (playbackSourcesRef.current.size === 0) {
+          playbackSourceRef.current = null;
+          isPlayingAudioRef.current = false;
+          setCallState("listening");
+        }
+      };
+      source.start(scheduleTime);
     } catch (e) {
       console.warn("[Playback] Failed to decode audio chunk:", e);
     }
-  }
-
-  // Schedule all decoded buffers sequentially without gaps
-  let scheduleTime = ctx.currentTime;
-  // If a source is currently playing, start after it finishes
-  if (playbackSourceRef.current) {
-    scheduleTime = Math.max(scheduleTime, playbackStartTimeRef.current);
-  }
-
-  for (const buffer of buffers) {
-    const source = ctx.createBufferSource();
-    source.buffer = buffer;
-    source.connect(ctx.destination);
-    playbackSourcesRef.current.add(source);
-    source.onended = () => playbackSourcesRef.current.delete(source);
-    source.start(scheduleTime);
-    scheduleTime += buffer.duration;
-    playbackSourceRef.current = source;
-    playbackStartTimeRef.current = scheduleTime;
-  }
-
-  // Important: update state when the *last* chunk finishes
-  const lastBuffer = buffers[buffers.length - 1];
-  if (lastBuffer) {
-    const finishTime = (scheduleTime - ctx.currentTime) * 1000;
-    setTimeout(() => {
-      if (playbackGeneration !== playbackGenerationRef.current) return;
-      playbackSourceRef.current = null;
-      // Check if more chunks arrived while we were playing
-      if (audioPlaybackQueue.current.length > 0) {
-        dequeueAndPlay();
-      } else {
-        isPlayingAudioRef.current = false;
-      }
-    }, finishTime + 50);
-  } else {
-    // No valid buffers decoded — try again
-    isPlayingAudioRef.current = false;
-    if (audioPlaybackQueue.current.length > 0) {
-      dequeueAndPlay();
-    }
-  }
+  });
 }
 
 // Stop speech immediately when the user starts talking and discard buffered audio.
 function stopPlaybackForBargeIn() {
   playbackGenerationRef.current += 1;
   audioPlaybackQueue.current.length = 0;
+  playbackDecodeChainRef.current = Promise.resolve();
   for (const source of playbackSourcesRef.current) {
     try { source.stop(); } catch (_) {}
     try { source.disconnect(); } catch (_) {}
@@ -298,7 +259,10 @@ const startCallSession = useCallback(async () => {
 
     ws.onopen = () => {
       setCallState("connecting");
-      ws.send(JSON.stringify({ type: "start_call" }));
+      ws.send(JSON.stringify({
+        type: "start_call",
+        thread_id: threadIdRef.current,
+      }));
       startAudioCapture(stream, ws);
     };
 
@@ -349,6 +313,26 @@ const startCallSession = useCallback(async () => {
                 { id: assistantMsgId, role: "assistant", text: "" },
               ]);
               setCallState("thinking");
+              break;
+
+            case "agent_token":
+              if (assistantMsgId) {
+                setCallMessages((prev) => prev.map((message) =>
+                  message.id === assistantMsgId
+                    ? { ...message, text: message.text + (msg.content || "") }
+                    : message
+                ));
+              }
+              break;
+
+            case "agent_done":
+              if (assistantMsgId && msg.full_content) {
+                setCallMessages((prev) => prev.map((message) =>
+                  message.id === assistantMsgId && !message.text
+                    ? { ...message, text: msg.full_content }
+                    : message
+                ));
+              }
               break;
 
             case "vad_speech_start":
