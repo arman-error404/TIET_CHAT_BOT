@@ -1,1 +1,2 @@
 - Use AnyDoc to crawl TIET’s official website and convert its PDFs, then index the content with PageIndex.
+- Add deadline and notice alerts so users can follow their programme and receive relevant counselling, payment, and hostel updates from TIET’s official admissions page.
