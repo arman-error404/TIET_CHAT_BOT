@@ -76,18 +76,8 @@ The backend uses `TYPESAFE_API_KEY` for Jev retrieval, `OPENROUTER_API_KEY` for 
 
 ## Continuous improvement priorities
 
-The next priorities focus on keeping the knowledge base current and improving answers using evidence from real conversations.
-
-- **Review traces regularly.**
-  Follow each request through conversation context, Jev decisions, retrieved sources, model configuration, and the final answer.
-  Identify whether failures come from missing or outdated data, extraction errors, retrieval choices, or model instructions, and turn recurring failures into regression questions.
-- **Build reliable PDF monitoring and updates.**
-  Discover and regularly check public PDFs linked from Thapar's official website, recording source URLs, content fingerprints, academic years, and document versions.
-  Process new or changed PDFs, validate their extracted content, and refresh affected facts and links before loading the updated knowledge base.
-  Preserve the previous working version when an update fails and report sources that could not be checked.
-- **Improve model instructions through evaluation.**
-  Regularly review each model's instructions, including Jev's retrieval decisions and the answer and voice system prompts, using observed failures from traces.
-  Version prompt changes and compare them on representative questions before adopting them, checking factual accuracy, source support, follow-up handling, response time, and cost.
+Review traces regularly to see what context, sources, and model settings shaped each answer, diagnose failures, and improve prompts through testing.
+Monitor PDFs linked from Thapar's official website, re-index changed documents, and validate updates before publishing them to the knowledge base.
 
 ## Verification
 
