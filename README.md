@@ -51,8 +51,9 @@ Traces are grouped by `thread_id` and flushed at shutdown; they show observable 
 
 ## Continuous improvement priorities
 
-Review traces regularly to see what context, sources, and model settings shaped each answer, diagnose failures, and improve prompts through testing.
-Monitor PDFs linked from Thapar's official website, re-index changed documents, and validate updates before publishing them to the knowledge base.
+- Regularly review traces to see which data and model settings shape answers and where the system fails.
+- Build a reliable system to check every PDF on Thapar's official website and update the knowledge base when PDFs change.
+- Regularly review and improve each model's system prompt to improve answer quality.
 
 ## Verification
 
