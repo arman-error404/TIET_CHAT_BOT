@@ -23,6 +23,7 @@ from backend.voice_transport import BrowserVoiceTransport, VoiceInput
 
 class BrowserConversationTests(unittest.IsolatedAsyncioTestCase):
     phone = False
+    enabled = False
 
     async def asyncSetUp(self):
         self.stt = QueueStt()
@@ -45,7 +46,7 @@ class BrowserConversationTests(unittest.IsolatedAsyncioTestCase):
 
         self.patches = [patch.object(self.normal.index, "read", side_effect=held_read),
                         patch("backend.voice_session.socket.getaddrinfo", return_value=[]),
-                        patch.dict(os.environ, {"VOICE_INTERRUPTION_ENABLED": "false"})]
+                        patch.dict(os.environ, {"VOICE_INTERRUPTION_ENABLED": str(self.enabled).lower()})]
         for item in self.patches:
             item.start()
         self.client = SimpleNamespace(
@@ -174,3 +175,22 @@ class BrowserConversationTests(unittest.IsolatedAsyncioTestCase):
 
 class TwilioConversationTests(BrowserConversationTests):
     phone = True
+
+
+class EnabledBrowserConversationTests(BrowserConversationTests):
+    enabled = True
+
+    async def test_audible_cancel_also_discards_call_owned_lookup(self):
+        from backend.voice_interruption import InterruptionDecision
+
+        self.script(turn("reply", "Verified scholarships answer."))
+        self.release.set()
+        await self.event("tts_done", self.base)
+        self.assertEqual(self.conversation.lookups["1"].status, "ready")
+        self.classifier.classify.return_value = InterruptionDecision("cancel", None, 1)
+        self.script(turn("cancel", "I've stopped the scholarship question.", lookup_id="1"))
+        await self.ask("Stop checking scholarships.")
+        await self.event("tts_done", self.base + 1)
+        self.classifier.classify.assert_awaited_once()
+        self.assertEqual(self.conversation.lookups["1"].status, "cancelled")
+        self.assertEqual(self.conversation.lookups["1"].evidence, [])

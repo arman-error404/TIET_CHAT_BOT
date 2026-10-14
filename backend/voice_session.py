@@ -332,6 +332,11 @@ async def run_voice_session(
         if uid != utterance_id or not owns(owner) or activity.user_speaking:
             return
         stop_timers()
+        if choice == "cancel" and conversation:
+            # Playback classification must not leave the independently owned
+            # Luna lookup alive when the caller explicitly cancels its question.
+            await accept_turn(text, detected, confidence)
+            return
         if choice == "cancel":
             fragments = []
             overlap_response_id = None
