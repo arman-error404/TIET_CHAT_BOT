@@ -56,9 +56,19 @@ Accepted voice language and concise spoken style apply to every call.
 Every response chooses exactly one strict tool: `read_pageindex` or `reply`.
 The request requires a tool choice and disables parallel tool calls.
 The reply tool explicitly commits the model to user-facing text, allowing decoded `reply.text` to stream immediately without waiting for response completion.
-Discard ordinary content accompanying a tool call and never send source arguments or the reply JSON envelope to chat or TTS.
+Discard ordinary content accompanying a tool call and never send source IDs or the reply JSON envelope to chat or TTS.
 Incomplete JSON escapes and split Unicode surrogate pairs wait until they can be decoded safely.
 The final call permits only `reply`, and the existing voice sender converts complete sentences while later words are still being generated.
+
+Only the first voice lookup schema adds a required `acknowledgment` string before `source_ids`, capped at 180 characters.
+Luna generates one complete sentence in the accepted voice language, tailored to the requested document check and varied using the previous acknowledgment from the same call.
+The parser emits `lookup_acknowledgment` as soon as that JSON string closes, while later source arguments can still be streaming.
+Incomplete escapes, malformed values, and unsafe Unicode do not produce speech or invalidate an otherwise valid source selection.
+This metadata is removed from source calls before they enter the model's subsequent request.
+The voice pipeline emits a response-scoped `agent_progress` event and queues the sentence for TTS with the final answer, using the existing owner, session, and interruption controls.
+Progress remains outside reply tokens and the final transcript, and a follow-up source batch cannot repeat it.
+The next voice turn receives the previous phrase as conversation data to encourage natural variation without templates or another model call.
+Chat, greetings, and clarifications continue directly through `reply`.
 
 ## Graph and dropdown integration
 

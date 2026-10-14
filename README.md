@@ -84,10 +84,15 @@ The backend derives document branches from those sources, reads at most three do
 If evidence is missing, one further batch is allowed before a final Luna call forced to `reply`.
 Source IDs and prior reads are validated before the entire batch executes, and duplicate IDs within a batch are read once.
 Whole source chunks are retained under a shared evidence allowance; omitted chunks are reported to the model as incomplete evidence.
-Query arguments and prose accompanying tool calls are never sent to TTS.
+Source IDs and ordinary prose accompanying tool calls are never sent to TTS.
 Luna must choose exactly one tool per response, with parallel tool calls disabled and strict schemas enabled.
 Decoded `reply.text` streams into chat and the voice sentence queue as it arrives, including greetings and answers after the first source batch.
 TTS receives each complete sentence while Luna can continue generating later sentences.
+For the first source lookup in a voice turn, Luna writes one short acknowledgment in the caller's current language before choosing source IDs.
+It describes the requested document check and varies its wording using the conversation and the previous acknowledgment from the same call.
+The acknowledgment goes directly to the active response's TTS queue as a complete sentence, without another model call or waiting for source retrieval.
+It is separate from the final answer and uses the same pause, resume, and cancellation controls.
+Greetings, direct replies, and subsequent source batches do not add another acknowledgment.
 
 Use `RETRIEVAL_MODE=llm_batch` to make this mode the standalone agent default.
 `NORMAL_LLM_REQUEST_TIMEOUT`, `NORMAL_LLM_MAX_SECONDS`, and `NORMAL_LLM_EVIDENCE_BYTES` default to 15 seconds per model call, 45 seconds per turn, and 32,000 bytes of source evidence.
