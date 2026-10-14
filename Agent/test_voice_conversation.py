@@ -1,0 +1,202 @@
+"""Deterministic main-model and background-job regressions, no live providers."""
+
+import asyncio
+import json
+import threading
+import unittest
+from unittest.mock import patch
+
+from langchain_core.messages import AIMessageChunk
+
+from Agent.normal_llm import NormalLLMAgent
+from Agent.test_batch_pageindex import batch_store
+from Agent.test_normal_llm import ScriptedModel
+from Agent.voice_conversation import VoiceConversation
+
+
+def turn(action, reply, source_ids=(), lookup_id=None):
+    return AIMessageChunk(content="", tool_call_chunks=[{
+        "name": "voice_turn", "id": "voice", "index": 0,
+        "args": json.dumps({"action": action, "reply": reply,
+                            "source_ids": list(source_ids), "lookup_id": lookup_id}),
+    }])
+
+
+class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.model = ScriptedModel([])
+        self.agent = NormalLLMAgent(batch_store(), model=self.model)
+        self.conversation = VoiceConversation(self.agent)
+        self.sources = list(self.agent.index.source_ids)
+
+    async def asyncTearDown(self):
+        await self.conversation.aclose()
+
+    async def collect(self, question):
+        return [event async for event in self.conversation.astream(question, language="pa-IN")]
+
+    def script(self, *responses):
+        self.model.script.extend([[response] for response in responses])
+
+    async def test_greeting_one_call_and_lookup_two_calls(self):
+        self.script(turn("reply", "Hello."), turn("lookup", "I'll check scholarships.", self.sources[:2]),
+                    turn("reply", "Verified scholarship details."))
+        with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
+            greeting = await self.collect("Hello")
+            self.assertEqual(len(self.model.calls), 1)
+            read.assert_not_called()
+            events = await self.collect("Scholarships?")
+            read.assert_called_once()
+        self.assertEqual(len(self.model.calls), 3)
+        self.assertEqual(greeting[-1]["full_content"], "Hello.")
+        self.assertEqual(events[0]["type"], "lookup_reply")
+        self.assertEqual(events[-1]["full_content"], "Verified scholarship details.")
+        self.assertIn("actual", self.model.calls[-1][0][1].content)
+        self.assertIn("Punjabi", self.model.calls[-1][0][0].content)
+
+    async def start_held_lookup(self):
+        self.started = threading.Event()
+        self.release = threading.Event()
+        original = self.agent.index.read
+
+        def read(*args):
+            self.started.set()
+            if not self.release.wait(2):
+                raise TimeoutError("Fixture lookup was never released")
+            return original(*args)
+
+        self.read_patch = patch.object(self.agent.index, "read", side_effect=read)
+        self.read_patch.start()
+        self.addCleanup(self.read_patch.stop)
+        self.addCleanup(self.release.set)
+        self.script(turn("lookup", "I'll check scholarships.", self.sources[:2]))
+        self.first = asyncio.create_task(self.collect("Scholarships?"))
+        await asyncio.wait_for(asyncio.to_thread(self.started.wait, 1), 1.5)
+        self.job = self.conversation.lookups["1"]
+        self.assertFalse(self.job.task.done())
+
+    async def detach(self):
+        self.first.cancel()
+        await asyncio.gather(self.first, return_exceptions=True)
+        self.assertFalse(self.job.task.cancelled())
+
+    async def test_status_is_main_model_reply_and_preserves_lookup(self):
+        await self.start_held_lookup()
+        await self.detach()
+        self.script(turn("wait", "ਮੈਂ ਅਜੇ ਜਾਂਚ ਕਰ ਰਿਹਾ ਹਾਂ।", lookup_id="1"),
+                    turn("reply", "Scholarship answer."))
+        events = []
+
+        async def status():
+            async for event in self.conversation.astream("How much time?", language="pa-IN"):
+                events.append(event)
+
+        task = asyncio.create_task(status())
+        while not events:
+            await asyncio.sleep(0)
+        self.assertEqual(events[0]["content"], "ਮੈਂ ਅਜੇ ਜਾਂਚ ਕਰ ਰਿਹਾ ਹਾਂ।")
+        self.assertFalse(task.done())
+        self.assertEqual(len(self.model.calls), 2)  # Selection and status; no classifier.
+        self.release.set()
+        await asyncio.wait_for(task, 1)
+        self.assertEqual(len(self.model.calls), 3)
+        self.assertEqual(events[-1]["full_content"], "Scholarship answer.")
+        self.assertEqual(self.agent.index.read.call_count, 1)
+
+    async def test_topic_change_parks_results_and_return_reuses_them(self):
+        await self.start_held_lookup()
+        await self.detach()
+        self.script(turn("reply", "What would you like to know about hostels?"))
+        events = await self.collect("Let's talk about hostels.")
+        self.release.set()
+        await asyncio.wait_for(self.job.task, 1)
+        self.assertEqual(self.job.status, "ready")
+        self.assertFalse(any("Scholarship answer" in event.get("content", "") for event in events))
+        calls_before = len(self.model.calls)
+        await asyncio.sleep(0)
+        self.assertEqual(len(self.model.calls), calls_before)  # Ready does not trigger unsolicited speech.
+        self.script(turn("resume", "I have those details now.", lookup_id="1"),
+                    turn("reply", "Scholarship answer."))
+        resumed = await self.collect("Back to scholarships.")
+        self.assertEqual(resumed[-1]["full_content"], "Scholarship answer.")
+        self.assertEqual(self.agent.index.read.call_count, 1)
+        self.assertIn("Scholarships?", self.model.calls[-1][0][1].content)
+
+    async def test_explicit_cancel_invalidates_late_results(self):
+        await self.start_held_lookup()
+        await self.detach()
+        self.script(turn("cancel", "I've stopped checking.", lookup_id="1"))
+        await self.collect("Stop checking scholarships.")
+        self.release.set()
+        await asyncio.sleep(0.02)
+        self.assertEqual(self.job.status, "cancelled")
+        self.assertEqual(self.job.evidence, [])
+        self.assertTrue(self.job.task.cancelled())
+
+    async def test_shutdown_cancels_jobs_and_clears_evidence(self):
+        await self.start_held_lookup()
+        await self.detach()
+        await self.conversation.aclose()
+        self.release.set()
+        self.assertTrue(self.job.task.cancelled())
+        self.assertEqual(self.conversation.lookups, {})
+
+    async def test_second_batch_is_third_call_and_final_cannot_read(self):
+        self.script(turn("lookup", "I'll check scholarships.", self.sources[:1]),
+                    turn("lookup", "I'll check the exceptions too.", self.sources[1:2], "1"),
+                    turn("reply", "Answer with exceptions."))
+        events = await self.collect("Scholarships and exceptions?")
+        self.assertEqual(len(self.model.calls), 3)
+        schema = self.model.calls[-1][2][0]["function"]["parameters"]
+        self.assertEqual(schema["properties"]["action"]["enum"], ["reply"])
+        self.assertEqual(len(self.conversation.lookups["1"].evidence), 2)
+        self.assertEqual(events[-1]["full_content"], "Answer with exceptions.")
+
+    async def test_failed_read_explains_gap_without_retry_loop(self):
+        self.script(turn("lookup", "I'll check scholarships.", self.sources[:1]),
+                    turn("reply", "I couldn't check those details."))
+        with patch.object(self.agent.index, "read", side_effect=OSError("fixture")):
+            events = await self.collect("Scholarships?")
+        self.assertEqual(len(self.model.calls), 2)
+        self.assertEqual(events[-1]["full_content"], "I couldn't check those details.")
+        self.assertEqual(self.conversation.lookups["1"].status, "failed")
+
+    async def test_unknown_sources_never_start_read(self):
+        self.script(turn("lookup", "I'll check.", ["invented"]))
+        with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
+            with self.assertRaises(ValueError):
+                await self.collect("Scholarships?")
+            read.assert_not_called()
+
+    async def test_spoken_lookup_notice_precedes_complete_source_arguments(self):
+        first = AIMessageChunk(content="", tool_call_chunks=[{
+            "name": "voice_turn", "id": "v", "index": 0,
+            "args": '{"action":"lookup","reply":"Let me check"',
+        }])
+        last = AIMessageChunk(content="", tool_call_chunks=[{
+            "name": None, "id": None, "index": 0,
+            "args": ',"source_ids":' + json.dumps(self.sources[:1]) + ',"lookup_id":null}',
+        }])
+        self.model.script.extend([[first, last], [turn("reply", "Answer.")]])
+        stream = self.conversation.astream("Scholarships?")
+        with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
+            event = await anext(stream)
+            self.assertEqual(event["content"], "Let me check")
+            read.assert_not_called()
+            remaining = [event async for event in stream]
+        self.assertEqual(remaining[-1]["full_content"], "Answer.")
+
+    async def test_final_answer_streams_before_complete_arguments(self):
+        first = AIMessageChunk(content="", tool_call_chunks=[{
+            "name": "voice_turn", "id": "v", "index": 0,
+            "args": '{"action":"reply","reply":"Hello',
+        }])
+        last = AIMessageChunk(content="", tool_call_chunks=[{
+            "name": None, "id": None, "index": 0,
+            "args": ' there.","source_ids":[],"lookup_id":null}',
+        }])
+        self.model.script.append([first, last])
+        stream = self.conversation.astream("Hello")
+        self.assertEqual(await anext(stream), {"type": "token", "content": "Hello"})
+        remaining = [event async for event in stream]
+        self.assertEqual(remaining[-1]["full_content"], "Hello there.")
