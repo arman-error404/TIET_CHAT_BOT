@@ -319,6 +319,12 @@ class TwilioRouteTests(unittest.TestCase):
         self.assertEqual(runtime.sessions, set())
 
     def test_real_shared_session_over_twilio_frames_greets_and_answers_then_cleans_up(self):
+        self.check_shared_session()
+
+    def test_phone_lookup_acknowledgment_audio_precedes_answer_generation(self):
+        self.check_shared_session(lookup=True)
+
+    def check_shared_session(self, lookup=False):
         stt = QueueStt()
         tts = FakeTtsSocket()
         runtime = self.app.state.telephony
@@ -331,6 +337,10 @@ class TwilioRouteTests(unittest.TestCase):
 
         async def answer(text, **kwargs):
             queries.append((text, kwargs))
+            if lookup:
+                yield {"type": "lookup_acknowledgment", "content": "I'll check the hostel fee details."}
+                if not await asyncio.to_thread(heard_first_sentence.wait, 2):
+                    raise AssertionError("Phone lookup acknowledgment waited for the answer")
             yield {"type": "tool_call", "name": "read_source", "args": "{source_id: private-tool-args}"}
             yield {"type": "token", "content": "The grounded answer. "}
             if not await asyncio.to_thread(heard_first_sentence.wait, 2):
@@ -373,9 +383,9 @@ class TwilioRouteTests(unittest.TestCase):
             sequence = 1
             for turn in range(2):
                 marks = 0
-                while marks < 2:
+                while marks < (3 if lookup and turn == 1 else 2):
                     packet = ws.receive_json()
-                    if turn == 1 and packet["event"] == "media":
+                    if turn == 1 and packet["event"] == "media" and not heard_first_sentence.is_set():
                         self.assertFalse(answer_completed.is_set())
                         heard_first_sentence.set()
                     if packet["event"] == "mark":
@@ -395,6 +405,8 @@ class TwilioRouteTests(unittest.TestCase):
         self.assertTrue(answer_completed.is_set())
         self.assertEqual(queries[0][1]["config"]["configurable"]["retrieval_provider"], "llm_batch")
         self.assertEqual(tts.convert.await_args_list[-1].args[0], "The grounded answer.")
+        if lookup:
+            self.assertEqual(tts.convert.await_args_list[-2].args[0], "I'll check the hostel fee details.")
         self.assertFalse(any("private-tool-args" in call.args[0] for call in tts.convert.await_args_list))
         self.assertEqual(queries[0][1]["config"]["configurable"]["thread_id"], "phone:" + CALL)
         self.agent.forget_thread.assert_awaited_once_with("phone:" + CALL)
