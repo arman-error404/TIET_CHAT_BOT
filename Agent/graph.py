@@ -682,11 +682,3 @@ class Agent:
             await retriever.client.aclose()
         if self.normal_agent is not None:
             await self.normal_agent.aclose()
-
-    def inspect_graph(self):
-        import tempfile
-        import webbrowser
-
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as image:
-            image.write(self.runnable.get_graph(xray=True).draw_mermaid_png())
-        webbrowser.open(f"file:///{image.name}")
