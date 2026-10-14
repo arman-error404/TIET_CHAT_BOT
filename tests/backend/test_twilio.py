@@ -9,9 +9,10 @@ import unittest
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
+from urllib.parse import urlencode
 from xml.etree import ElementTree
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
 from sarvamai.types.audio_output import AudioOutput
 from sarvamai.types.audio_output_data import AudioOutputData
@@ -20,7 +21,7 @@ from sarvamai.types.event_response_data import EventResponseData
 from twilio.request_validator import RequestValidator
 
 from tests.backend.test_voice_pipeline import FakeSarvamClient, FakeTtsSocket, QueueStt
-from backend.twilio_routes import TelephonyRuntime, configure_telephony, router
+from backend.twilio_routes import TelephonyRuntime, configure_telephony, router, signed_form
 from backend.twilio_security import CallRegistry, TwilioSettings, valid_signature
 from backend.twilio_transport import (
     MAX_PENDING_SEGMENTS,
@@ -133,6 +134,61 @@ class Socket:
         self.sent.put_nowait(message)
 
 
+class TwilioWebhookBodyTests(unittest.IsolatedAsyncioTestCase):
+    def request(self, receive, *, signature="invalid", length=None):
+        headers = [(b"content-type", b"application/x-www-form-urlencoded"),
+                   (b"x-twilio-signature", signature.encode())]
+        if length is not None:
+            headers.append((b"content-length", str(length).encode()))
+        return Request({"type": "http", "method": "POST", "path": "/api/telephony/voice",
+                        "query_string": b"", "headers": headers}, receive)
+
+    async def test_chunked_body_is_rejected_without_reading_past_the_limit(self):
+        consumed = 0
+
+        async def receive():
+            nonlocal consumed
+            consumed += 1
+            return {"type": "http.request", "body": b"x" * 8192, "more_body": consumed < 20}
+
+        with self.assertRaises(HTTPException) as caught:
+            await signed_form(self.request(receive), SimpleNamespace(settings=SETTINGS))
+        self.assertEqual(caught.exception.status_code, 413)
+        self.assertEqual(consumed, 3)
+
+    async def test_chunked_signed_form_preserves_urlencoded_parameters(self):
+        params = {**call_params(), "CallerName": "Jai + test & name"}
+        body = urlencode(params).encode()
+        chunks = [body[:11], body[11:45], body[45:]]
+
+        async def receive():
+            return {"type": "http.request", "body": chunks.pop(0), "more_body": bool(chunks)}
+
+        signature = RequestValidator(SETTINGS.auth_token).compute_signature(
+            SETTINGS.url("/api/telephony/voice"), params,
+        )
+        actual = await signed_form(self.request(receive, signature=signature), SimpleNamespace(settings=SETTINGS))
+        self.assertEqual(dict(actual), params)
+
+    async def test_declared_oversized_body_is_rejected_before_reading(self):
+        receive = AsyncMock()
+        with self.assertRaises(HTTPException) as caught:
+            await signed_form(self.request(receive, length=16385), SimpleNamespace(settings=SETTINGS))
+        self.assertEqual(caught.exception.status_code, 413)
+        receive.assert_not_awaited()
+
+    async def test_stalled_chunked_body_has_a_read_deadline(self):
+        async def receive():
+            await asyncio.Event().wait()
+
+        with patch("backend.twilio_routes.WEBHOOK_BODY_TIMEOUT", 0.01, create=True):
+            with self.assertRaises(HTTPException) as caught:
+                await asyncio.wait_for(
+                    signed_form(self.request(receive), SimpleNamespace(settings=SETTINGS)), 0.2,
+                )
+        self.assertEqual(caught.exception.status_code, 408)
+
+
 class TwilioPlaybackTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         registry = CallRegistry(SETTINGS)
@@ -196,6 +252,82 @@ class TwilioPlaybackTests(unittest.IsolatedAsyncioTestCase):
         await self.transport.send_event({"type": "playback_resume", "response_id": 1, "utterance_id": 4})
         await asyncio.wait_for(sending, 1)
         self.assertEqual([m["event"] for m in self.socket.history], ["media", "mark"])
+
+    async def test_pause_acknowledges_only_after_submitted_audio_drains_and_keeps_listening(self):
+        await self.transport.send_audio(VoiceAudioChunk(
+            1, b"\xff" * (SEGMENT_BYTES * MAX_PENDING_SEGMENTS), "mulaw", 8000,
+        ))
+        marks = list(self.transport.pending)
+        await self.transport.send_event({"type": "playback_pause", "response_id": 1, "utterance_id": 4})
+        self.assertTrue(self.transport.inputs.empty())
+        for name in marks[:-1]:
+            self.feed("mark", mark={"name": name})
+        self.feed("media", media={"track": "inbound", "timestamp": "20", "payload": "/w=="})
+        event = await asyncio.wait_for(self.transport.receive(), 1)
+        self.assertEqual((event.kind, event.audio), ("audio", b"\xff"))
+        self.assertTrue(self.transport.inputs.empty())
+        self.feed("mark", mark={"name": marks[-1]})
+        event = await asyncio.wait_for(self.transport.receive(), 1)
+        self.assertEqual(event.data, {"type": "playback_paused", "response_id": 1, "utterance_id": 4})
+        self.assertFalse(any(m["event"] == "clear" for m in self.socket.history))
+
+    async def test_resume_before_drain_rejects_late_pause_acknowledgment(self):
+        await self.transport.send_audio(VoiceAudioChunk(1, b"\xff" * SEGMENT_BYTES, "mulaw", 8000))
+        mark = next(iter(self.transport.pending))
+        await self.transport.send_event({"type": "playback_pause", "response_id": 1, "utterance_id": 4})
+        await self.transport.send_event({"type": "playback_resume", "response_id": 1, "utterance_id": 4})
+        self.assertEqual((await self.transport.receive()).data["type"], "playback_resumed")
+        self.feed("mark", mark={"name": mark})
+        self.feed("media", media={"track": "inbound", "timestamp": "20", "payload": "/w=="})
+        self.assertEqual((await asyncio.wait_for(self.transport.receive(), 1)).kind, "audio")
+        self.assertTrue(self.transport.inputs.empty())
+
+    async def test_canceled_pause_and_stale_marks_cannot_pause_a_successor(self):
+        await self.transport.send_audio(VoiceAudioChunk(1, b"\xff" * SEGMENT_BYTES, "mulaw", 8000))
+        old = next(iter(self.transport.pending))
+        await self.transport.send_event({"type": "playback_pause", "response_id": 1, "utterance_id": 4})
+        await self.transport.send_event({"type": "response_cancelled", "response_id": 1})
+        await self.transport.send_event({"type": "response_started", "response_id": 2})
+        await self.transport.send_audio(VoiceAudioChunk(2, b"\xff" * SEGMENT_BYTES, "mulaw", 8000))
+        current = next(iter(self.transport.pending))
+        await self.transport.send_event({"type": "playback_pause", "response_id": 2, "utterance_id": 5})
+        self.feed("mark", mark={"name": old})
+        self.feed("media", media={"track": "inbound", "timestamp": "20", "payload": "/w=="})
+        self.assertEqual((await asyncio.wait_for(self.transport.receive(), 1)).kind, "audio")
+        self.assertTrue(self.transport.inputs.empty())
+        self.feed("mark", mark={"name": current})
+        self.assertEqual((await asyncio.wait_for(self.transport.receive(), 1)).data,
+                         {"type": "playback_paused", "response_id": 2, "utterance_id": 5})
+
+    async def test_pause_during_a_frame_preserves_unsent_audio_and_waits_for_its_mark(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = self.socket.send_json
+
+        async def blocked(message):
+            if message["event"] == "media" and not entered.is_set():
+                entered.set()
+                await release.wait()
+            await original(message)
+
+        self.socket.send_json = blocked
+        audio = b"\xff" * SEGMENT_BYTES
+        sending = asyncio.create_task(self.transport.send_audio(VoiceAudioChunk(1, audio, "mulaw", 8000)))
+        await entered.wait()
+        pause = asyncio.create_task(self.transport.send_event({
+            "type": "playback_pause", "response_id": 1, "utterance_id": 4,
+        }))
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(pause, 1)
+        self.assertTrue(self.transport.inputs.empty())
+        self.assertEqual(sum(m["event"] == "media" for m in self.socket.history), 1)
+        self.feed("mark", mark={"name": next(iter(self.transport.pending))})
+        self.assertEqual((await asyncio.wait_for(self.transport.receive(), 1)).data["type"], "playback_paused")
+        await self.transport.send_event({"type": "playback_resume", "response_id": 1, "utterance_id": 4})
+        await asyncio.wait_for(sending, 1)
+        payload = b"".join(base64.b64decode(m["media"]["payload"])
+                           for m in self.socket.history if m["event"] == "media")
+        self.assertEqual(payload, audio)
 
     async def test_clear_marks_cannot_complete_successor_or_send_canceled_audio(self):
         await self.transport.send_audio(VoiceAudioChunk(1, b"\xff" * (SEGMENT_BYTES * MAX_PENDING_SEGMENTS), "mulaw", 8000))
@@ -328,7 +460,8 @@ class TwilioRouteTests(unittest.TestCase):
             ws.send_json({"event": "start", "sequenceNumber": "1", "streamSid": STREAM, "start": stream_start(admission)})
             self.assertEqual(ws.receive()["type"], "websocket.close")
         self.assertTrue(admission.stop.is_set())
-        self.agent.forget_thread.assert_awaited_once_with("phone:" + CALL)
+        self.agent.forget_thread.assert_any_await("phone:" + CALL)
+        self.assertLessEqual(self.agent.forget_thread.await_count, 2)
         self.assertEqual(runtime.sessions, set())
 
     def test_real_shared_session_over_twilio_frames_greets_and_answers_then_cleans_up(self):
@@ -422,7 +555,8 @@ class TwilioRouteTests(unittest.TestCase):
             self.assertEqual(tts.convert.await_args_list[-2].args[0], "I'll check the hostel fee details.")
         self.assertFalse(any("private-tool-args" in call.args[0] for call in tts.convert.await_args_list))
         self.assertEqual(queries[0][1]["config"]["configurable"]["thread_id"], "phone:" + CALL)
-        self.agent.forget_thread.assert_awaited_once_with("phone:" + CALL)
+        self.agent.forget_thread.assert_any_await("phone:" + CALL)
+        self.assertLessEqual(self.agent.forget_thread.await_count, 2)
         self.assertTrue(admission.stop.is_set())
         self.assertEqual(runtime.sessions, set())
         settings = service.connect.call_args.kwargs

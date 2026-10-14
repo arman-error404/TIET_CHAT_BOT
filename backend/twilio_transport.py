@@ -35,6 +35,8 @@ class TwilioVoiceTransport:
         self.generation = 0
         self.mark_counter = 0
         self.pending = {}
+        self.pause_request = None
+        self.pause_barrier = False
         self.sequence = 0
         self.timestamp = -1
         self.failed = False
@@ -63,6 +65,8 @@ class TwilioVoiceTransport:
         self.playable.set()
         self.capacity.set()
         self.pending.clear()
+        self.pause_request = None
+        self.pause_barrier = False
         while not self.inputs.empty():
             self.inputs.get_nowait()
         self.input_audio_bytes = 0
@@ -86,6 +90,19 @@ class TwilioVoiceTransport:
             self.capacity.clear()
         await self._write("mark", mark={"name": name})
 
+    def _acknowledge_drained_pause(self):
+        if self.pause_request is None or not self.pause_barrier or self.closed.is_set():
+            return
+        rid, generation, utterance_id = self.pause_request
+        if rid != self.response_id or generation != self.generation:
+            return
+        if any(mark[:2] == (rid, generation) for mark in self.pending.values()):
+            return
+        self.pause_request = None
+        self._enqueue(VoiceInput("control", {
+            "type": "playback_paused", "response_id": rid, "utterance_id": utterance_id,
+        }))
+
     async def send_event(self, message):
         kind = message["type"]
         rid = message.get("response_id")
@@ -96,14 +113,23 @@ class TwilioVoiceTransport:
             }))
         elif kind == "response_started":
             self.response_id = rid
+            self.pause_request = None
+            self.pause_barrier = False
             self.playable.set()
         elif kind == "playback_pause" and rid == self.response_id:
             self.playable.clear()
-            self._enqueue(VoiceInput("control", {
-                "type": "playback_paused", "response_id": rid,
-                "utterance_id": message["utterance_id"],
-            }))
+            request = (rid, self.generation, message["utterance_id"])
+            self.pause_request = request
+            self.pause_barrier = False
+            async with self.writer:
+                # An in-flight frame must acquire its mark before we can report
+                # silence. Incoming audio continues on the independent reader.
+                if self.pause_request == request:
+                    self.pause_barrier = True
+                    self._acknowledge_drained_pause()
         elif kind == "playback_resume" and rid == self.response_id:
+            self.pause_request = None
+            self.pause_barrier = False
             self.playable.set()
             self._enqueue(VoiceInput("control", {
                 "type": "playback_resumed", "response_id": rid,
@@ -114,6 +140,8 @@ class TwilioVoiceTransport:
             self.response_id = None
             self.generation += 1
             self.pending.clear()
+            self.pause_request = None
+            self.pause_barrier = False
             self.capacity.set()
             self.playable.set()
             if not self.closed.is_set():
@@ -133,7 +161,8 @@ class TwilioVoiceTransport:
         if len(chunk.audio) > MAX_AUDIO_PACKET_BYTES:
             raise ValueError("Phone speech packet exceeds ten seconds of retained audio")
         rid, generation = chunk.response_id, self.generation
-        for offset in range(0, len(chunk.audio), SEGMENT_BYTES):
+        offset = 0
+        while offset < len(chunk.audio):
             await self.playable.wait()
             await asyncio.wait_for(self.capacity.wait(), timeout=5)
             if self.closed.is_set() or rid != self.response_id or generation != self.generation:
@@ -143,16 +172,20 @@ class TwilioVoiceTransport:
                     return
                 # A pause may have arrived while this sender waited for the writer.
                 if not self.playable.is_set():
-                    await self.playable.wait()
+                    continue
+                segment = chunk.audio[offset:offset + SEGMENT_BYTES]
+                sent = 0
+                for position in range(0, len(segment), FRAME_BYTES):
                     if self.closed.is_set() or rid != self.response_id or generation != self.generation:
                         return
-                segment = chunk.audio[offset:offset + SEGMENT_BYTES]
-                for position in range(0, len(segment), FRAME_BYTES):
-                    if rid != self.response_id or generation != self.generation:
-                        return
-                    payload = base64.b64encode(segment[position:position + FRAME_BYTES]).decode("ascii")
+                    if not self.playable.is_set():
+                        break
+                    frame = segment[position:position + FRAME_BYTES]
+                    payload = base64.b64encode(frame).decode("ascii")
                     await self._write("media", media={"payload": payload})
-                if rid == self.response_id and generation == self.generation and not self.closed.is_set():
+                    sent += len(frame)
+                offset += sent
+                if sent and rid == self.response_id and generation == self.generation and not self.closed.is_set():
                     await self._mark(rid)
 
     async def _read(self):
@@ -193,6 +226,7 @@ class TwilioVoiceTransport:
                         self._enqueue(VoiceInput("control", {
                             "type": "playback_done", "response_id": mark[0],
                         }))
+                    self._acknowledge_drained_pause()
                 elif kind == "stop":
                     stop = data.get("stop", {})
                     if (stop.get("callSid") != self.admission.call_sid
