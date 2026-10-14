@@ -6,6 +6,7 @@ import logging
 import os
 import socket
 import uuid
+from contextlib import aclosing
 
 from fastapi import WebSocketDisconnect
 from sarvamai.types.realtime_audio_input import RealtimeAudioInput
@@ -208,51 +209,52 @@ async def run_voice_session(
             try:
                 stream = (conversation.astream(text, language=response_language) if conversation
                           else voice_agent.astream(text, config={"configurable": turn_config}))
-                async for event in stream:
-                    if not owns(owner):
-                        return
-                    activity.touch()
-                    if event.get("type") == "lookup_reply":
-                        content = event.get("content", "").strip()
-                        owner.lookup_pending = event.get("action") in {"lookup", "wait", "resume"}
-                        owner.generated_text = (owner.generated_text + content + " ")[-6000:]
-                        await emit("agent_progress", owner, content=content)
-                        await owner.put_text(content + " ", flush=True)
-                    elif event.get("type") == "lookup_pending":
-                        owner.lookup_pending = True
-                    elif event.get("type") == "lookup_ready":
-                        # Evidence is ready, but the answer model may still be
-                        # running. Keep conversational routing until speech starts.
-                        pass
-                    elif event.get("type") == "lookup_acknowledgment" and not acknowledged:
-                        content = event.get("content", "")
-                        if not isinstance(content, str) or not content.strip() or len(content) > 180:
-                            continue
-                        content = content.strip()
-                        acknowledged = True
-                        owner.lookup_pending = True
-                        previous_lookup_acknowledgment = content
-                        await emit("agent_progress", owner, content=content)
-                        # Complete the sentence boundary so TTS can send it while
-                        # source selection and retrieval are still in progress.
-                        speech = content + ("" if content.endswith((".", "!", "?", "।")) else ".") + " "
-                        owner.generated_text = (owner.generated_text + speech)[-6000:]
-                        await owner.put_text(speech, flush=True)
-                    elif event.get("type") == "token":
-                        owner.lookup_pending = False
-                        content = event.get("content", "")
-                        answer_text = (answer_text + content)[-6000:]
-                        owner.generated_text = (owner.generated_text + content)[-6000:]
-                        await emit("agent_token", owner, content=content)
-                        await owner.put_text(content)
-                    elif event.get("type") == "done":
-                        owner.lookup_pending = False
-                        completed = True
-                        await emit("agent_done", owner, full_content=event.get("full_content", ""))
-                        recent_history.append({"role": "assistant", "text": owner.generated_text[-800:]})
-                        del recent_history[:-6]
-                    elif event.get("type") == "tool_call":
-                        owner.lookup_pending = True
+                async with aclosing(stream):
+                    async for event in stream:
+                        if not owns(owner):
+                            return
+                        activity.touch()
+                        if event.get("type") == "lookup_reply":
+                            content = event.get("content", "").strip()
+                            owner.lookup_pending = event.get("action") in {"lookup", "wait", "resume"}
+                            owner.generated_text = (owner.generated_text + content + " ")[-6000:]
+                            await emit("agent_progress", owner, content=content)
+                            await owner.put_text(content + " ", flush=True)
+                        elif event.get("type") == "lookup_pending":
+                            owner.lookup_pending = True
+                        elif event.get("type") == "lookup_ready":
+                            # Evidence is ready, but the answer model may still be
+                            # running. Keep conversational routing until speech starts.
+                            pass
+                        elif event.get("type") == "lookup_acknowledgment" and not acknowledged:
+                            content = event.get("content", "")
+                            if not isinstance(content, str) or not content.strip() or len(content) > 180:
+                                continue
+                            content = content.strip()
+                            acknowledged = True
+                            owner.lookup_pending = True
+                            previous_lookup_acknowledgment = content
+                            await emit("agent_progress", owner, content=content)
+                            # Complete the sentence boundary so TTS can send it while
+                            # source selection and retrieval are still in progress.
+                            speech = content + ("" if content.endswith((".", "!", "?", "।")) else ".") + " "
+                            owner.generated_text = (owner.generated_text + speech)[-6000:]
+                            await owner.put_text(speech, flush=True)
+                        elif event.get("type") == "token":
+                            owner.lookup_pending = False
+                            content = event.get("content", "")
+                            answer_text = (answer_text + content)[-6000:]
+                            owner.generated_text = (owner.generated_text + content)[-6000:]
+                            await emit("agent_token", owner, content=content)
+                            await owner.put_text(content)
+                        elif event.get("type") == "done":
+                            owner.lookup_pending = False
+                            completed = True
+                            await emit("agent_done", owner, full_content=event.get("full_content", ""))
+                            recent_history.append({"role": "assistant", "text": owner.generated_text[-800:]})
+                            del recent_history[:-6]
+                        elif event.get("type") == "tool_call":
+                            owner.lookup_pending = True
                 if not completed and owns(owner):
                     await emit("agent_done", owner, full_content=answer_text)
                 await owner.text_queue.put(None)

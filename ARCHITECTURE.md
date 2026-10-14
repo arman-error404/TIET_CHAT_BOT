@@ -100,10 +100,15 @@ Caller ID limits routing; it is not authentication for sensitive actions.
 Account streaming access, recipient verification, and India geographic permissions must be checked on the actual account.
 Current trial restrictions and India requirements are documented by [Twilio](https://www.twilio.com/docs/usage/trials/try-out-voice#blocked-verbs) and its [India calling guidelines](https://www.twilio.com/en-us/guidelines/in/voice).
 
-Run one backend worker without auto-reload and keep the laptop, tunnel, and network available:
+Run one backend worker without auto-reload and keep the laptop and network available:
 
 ```bash
 uv run uvicorn backend.main:app --host 127.0.0.1 --port 8000
+```
+
+In another terminal, start the tunnel:
+
+```bash
 ngrok http 8000 --traffic-policy-file ngrok-telephony.yml --inspect=false
 ```
 
@@ -113,7 +118,7 @@ The tunnel exposes only signed telephony routes; a browser login or challenge mu
 The default is one concurrent call with a 600-second maximum.
 
 Outbound request IDs prevent duplicate dialing.
-If a creation attempt times out, check Twilio Console and reconcile it using `backend.call_scout --resolve-request <id> --call-sid CA...`.
+If a creation attempt times out, check Twilio Console and reconcile it using `uv run python -m backend.call_scout --resolve-request <id> --call-sid CA...`.
 Use `--no-call-created` instead of `--call-sid` only when Console confirms no call was created.
 Do not delete `.state/phone-calls.sqlite3` or blindly redial after an ambiguous failure.
 No recording or automatic call-creation retry is enabled.

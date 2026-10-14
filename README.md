@@ -30,7 +30,8 @@ Set `NEXT_PUBLIC_API_URL` if the frontend needs a different backend origin.
 
 ## Conversation behavior
 
-The dropdown chooses Decisions, Jev, or Normal LLM (GPT-6 Luna) for chat and new calls.
+The dropdown chooses Decisions, Jev, or Normal LLM (GPT-6 Luna) for chat and new browser calls.
+Phone calls use `TWILIO_RETRIEVAL_PROVIDER` from the server configuration.
 It starts at Normal LLM; requests omitting a provider still default to Decisions at the API boundary.
 The provider stays fixed during a call.
 
