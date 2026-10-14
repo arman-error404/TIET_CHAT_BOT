@@ -231,6 +231,18 @@ const startAudioCapture = useCallback((stream, ws, onError) => {
         }
         assistantMsgId = null;
       };
+      const moveEmptyAssistantToEnd = () => {
+        const ownedMessageId = assistantMsgId;
+        if (!ownedMessageId) return;
+        setCallMessages((messages) => {
+          const index = messages.findIndex((message) => message.id === ownedMessageId);
+          if (index < 0 || messages[index].text) return messages;
+          const next = messages.slice();
+          const [placeholder] = next.splice(index, 1);
+          next.push(placeholder);
+          return next;
+        });
+      };
       const acceptsUtterance = (msg) => {
         if (!playback.accepts(msg.response_id)) return false;
         if (Number.isInteger(msg.utterance_id) && msg.utterance_id < utteranceId) return false;
@@ -274,9 +286,13 @@ const startAudioCapture = useCallback((stream, ws, onError) => {
             decisionPending = false;
             break;
           case "response_cancelled":
+            if (!playback.accepts(msg.response_id)) break;
+            // cancel() emits a playback state synchronously, so clear the pending
+            // decision first or its onState callback will leave the UI processing.
+            decisionPending = false;
+            userSpeaking = false;
             if (!playback.cancel(msg.response_id)) break;
             clearEmptyAssistant();
-            decisionPending = false;
             if (msg.text) appendUser(msg.text);
             break;
           case "transcript":
@@ -296,6 +312,7 @@ const startAudioCapture = useCallback((stream, ws, onError) => {
             userSpeaking = false;
             decisionPending = false;
             appendUser(msg.text);
+            moveEmptyAssistantToEnd();
             setCallState(playback.playing ? "speaking" : "listening");
             break;
           case "status_reply":
@@ -306,6 +323,7 @@ const startAudioCapture = useCallback((stream, ws, onError) => {
             if (msg.reply) setCallMessages((messages) => [...messages, {
               id: crypto.randomUUID(), role: "assistant", text: msg.reply,
             }]);
+            moveEmptyAssistantToEnd();
             setCallState(playback.playing ? "speaking" : "thinking");
             break;
           case "interruption_pending":
@@ -370,6 +388,14 @@ const startAudioCapture = useCallback((stream, ws, onError) => {
           case "speech_end":
             userSpeaking = false;
             if (!interruptionEnabled || !playback.playing) setCallState("processing");
+            break;
+          case "utterance_resolved":
+            if (!Number.isInteger(msg.utterance_id) || msg.utterance_id < utteranceId) break;
+            if (msg.response_id != null && !playback.accepts(msg.response_id)) break;
+            utteranceId = msg.utterance_id;
+            userSpeaking = false;
+            decisionPending = false;
+            if (["listening", "thinking", "speaking"].includes(msg.state)) setCallState(msg.state);
             break;
         }
       };
