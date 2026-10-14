@@ -115,6 +115,10 @@ Actual Twilio/carrier calls, public signature validation through ngrok, and phon
 Set `VOICE_INTERRUPTION_ENABLED=true` in `.env` to classify speech that overlaps Scout's playback with Jev.
 Scout continues the same answer for clear listening acknowledgments and gives the caller a turn for questions, corrections, confusion, or answers to Scout's questions.
 Short inputs such as "no" and "what" are sent to Jev with conversation context.
+During a confirmed source lookup, status questions such as "how much time?" receive a short reply in the call's language while the original lookup continues.
+These utterances are classified with Jev even when playback has gone quiet or ordinary playback interruption classification is disabled.
+The original question, source results, generation task, and final answer remain separate from status speech and its transcript message.
+An explicit cancellation stops the pending work without starting a replacement question; an actual replacement question cancels the old response and starts the new one.
 Uncertain decisions and provider failures give the caller the floor.
 
 Playback continues during overlapping speech, transcription, and classification until Jev accepts a caller turn.
@@ -130,7 +134,7 @@ Jev infers whether the caller is answering a question from conversational contex
 `VOICE_INTERRUPTION_TIMEOUT_MS` defaults to 4000.
 `VOICE_INTERRUPTION_TRANSCRIPT_TIMEOUT_MS` defaults to 1500 and recovers when speech ends without a transcript.
 Recovery retains the original speech overlap so a delayed acknowledgment is still classified against the same response.
-The feature defaults off for controlled enablement.
+Ordinary playback interruption classification defaults off for controlled enablement; confirmed lookup status handling uses the same contextual classifier independently.
 Deploy the frontend and backend together because voice calls require protocol version 2.
 
 ## Retrieval providers

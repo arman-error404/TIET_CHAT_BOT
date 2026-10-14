@@ -39,6 +39,7 @@ Keep Jev responsible for the turn decision and the existing voice agent responsi
 Use one Jev request per completed overlapping utterance, including short inputs such as "no", "what", "yes", and "okay".
 Normal input while Scout is listening follows the existing answering path without interruption classification.
 User speech while the agent is thinking can supersede the pending answer through the existing turn path.
+For a confirmed source lookup, contextual status checks and passive acknowledgments preserve the original task, including quiet gaps after progress speech.
 
 Support acknowledgments and interruptions in the languages the current speech pipeline supports, including native scripts and mixed-language utterances.
 Language coverage is an acceptance requirement to evaluate, not a promise that every language will work equally well.
@@ -60,12 +61,14 @@ The current code has no exact text-to-playback alignment.
 Label the assistant excerpt as generated text rather than claiming that the caller heard every word.
 When the caller might be answering a question, uncertainty favors taking a turn.
 
-Ask one typed Choice question with three code-defined options:
+Ask one typed Choice question with five code-defined options:
 
 | Choice | Meaning | Application behavior |
 | --- | --- | --- |
 | `acknowledgment` | The caller is clearly just following the explanation. | Continue or resume the existing response. |
-| `take_turn` | The caller asks, corrects, rejects, expresses confusion, requests a stop, or answers a question. | End the old response and accept the caller's turn. |
+| `status` | The caller asks about progress or remaining wait for the pending lookup. | Speak a short localized status reply and preserve the lookup. |
+| `cancel` | The caller explicitly abandons the current request without a replacement. | Cancel the owned work and audio without creating another request. |
+| `take_turn` | The caller asks a new or replacement question, corrects, rejects, expresses confusion, or answers a question. | End the old response and accept the caller's turn. |
 | `uncertain` | The available context does not establish a listening acknowledgment. | Give the caller the floor. |
 
 Require the complete utterance before deciding to ignore it.
@@ -77,6 +80,21 @@ Validate the returned answer type and allowed choice using the existing TypeSafe
 Record returned confidence and probabilities when present, but do not assume that they are calibrated.
 Use an explicit `uncertain` option instead of inventing an untested confidence cutoff.
 Missing credentials, timeout, invalid output, or request failure all resolve to taking a turn.
+
+The classifier receives `lookup_pending`, the original user question, and recent conversation context.
+It distinguishes a question about waiting from a question about a programme's duration using that context rather than keyword matching.
+Lookup overlap is captured at speech start so finishing the lookup before the final transcript or classification does not turn a status check into a replacement question.
+If the answer has already started, resume that answer instead of claiming it is still being checked.
+Status handling is available during confirmed lookups even when ordinary playback interruption classification is off, and it uses the existing Jev credentials and deadline.
+Short status speech is queued as a complete, explicitly flushed utterance under the current response ID, while the original generation task and model conversation remain intact.
+The frontend displays the short exchange separately and continues updating the original answer message.
+Source results, terminal completion, response cancellation, and stale-audio rejection keep their original ownership rules.
+
+Current status regressions use injected classifier, STT, and TTS fixtures on the browser adapter and actual Twilio transport, with returned marks and synthetic phone frames.
+They verify preserved source selection and results, localized replies, quiet lookup gaps, completion races, passive acknowledgments, cancellation, replacement questions, and rejected late results/audio.
+These mocked checks do not constitute integrated microphone/browser playback or real phone-call validation.
+Separate live Jev checks passed for eight generated utterances covering status, acknowledgment, cancellation, replacement, a programme-duration question, a negated stop request, and Hindi/Punjabi status questions.
+Live Sarvam checks verify short-phrase flushing separately from status intent classification.
 
 ## Playback and decision sequence
 

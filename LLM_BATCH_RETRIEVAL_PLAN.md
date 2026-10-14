@@ -71,6 +71,8 @@ The TTS receiver tracks flush completions in order and keeps the session open af
 Progress remains outside reply tokens and the final transcript, and a follow-up source batch cannot repeat it.
 The next voice turn receives the previous phrase as conversation data to encourage natural variation without templates or another model call.
 Chat, greetings, and clarifications continue directly through `reply`.
+During a pending lookup, a contextual status question receives a brief localized reply through the same response's speech queue without replacing the original Luna request or source results.
+Status speech and its frontend message remain outside the final answer, and explicit cancellation or a replacement question invalidates the appropriate response and its late output.
 
 ## Graph and dropdown integration
 
@@ -111,7 +113,7 @@ Graph and endpoint checks verified provider selection, preserved context, voice 
 The live gateway accepted strict reply and source-selection schemas against synthetic documents, using one call for a greeting and two calls for a six-source answer.
 Real-corpus checks on 2026-10-14 passed for a greeting, scholarships, and bachelor's/master's programmes, using one, two, and two calls respectively with no rejected selections.
 First reply text arrived at approximately 1.86, 3.38, and 3.17 seconds respectively, and each streamed reply matched the completed answer.
-The full local suite passed with 206 Python tests, 9 frontend tests, and Ruff.
+The full local suite passed with 219 Python tests, 9 frontend tests, Ruff, and the frontend production build.
 Coverage includes synchronous and asynchronous SDK streaming, graph-to-TTS progress delivery, cancellation, and a signed Twilio WebSocket mock proving lookup audio is queued before answer generation.
 Live OpenRouter checks against generated `batch_store` fixtures covered a greeting with no acknowledgment and four two-call lookups in English, a varied English follow-up, Hindi, and Punjabi, with no invalid selections.
 Lookup progress arrived at 1.819 to 2.100 seconds, ahead of first answer text at 3.924 to 4.058 seconds.
@@ -119,5 +121,7 @@ Separate Sarvam probes returned synthetic English, Hindi, and Punjabi acknowledg
 The short-phrase follow-up verified 10-13-character acknowledgments with explicit flushing in all three languages and both browser WAV and phone mu-law formats.
 All six live cases returned acknowledgment audio before answer release and received two provider flush completions while emitting only one final response completion.
 Buffered-provider regressions cover early audio, completion ordering, pause/resume, and cancellation.
+Status regressions use mocked STT/TTS and classifier results on browser and Twilio paths to verify original source results, quiet gaps, completion races, cancellation, replacement questions, and stale output rejection.
+Separate live Jev checks passed eight synthetic intent cases, including Hindi and Punjabi status questions; they do not constitute a real phone or microphone call.
 These separate provider probes do not verify integrated microphone input, real phone or browser playback, or comparative audible latency.
 Evaluate warm and cold calls using the same corpus, question, conversation, and speech settings before claiming faster responses or promoting the default.
