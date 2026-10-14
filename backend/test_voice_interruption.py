@@ -78,12 +78,31 @@ class VoiceInterruptionTests(unittest.IsolatedAsyncioTestCase):
         await classifier.aclose()
         client.aclose.assert_not_awaited()
 
-    async def test_acknowledgment_is_only_choice_that_does_not_take_turn(self):
+    async def test_contextual_choices_preserve_status_and_acknowledgments(self):
         for choice, takes_turn in (("acknowledgment", False), ("uncertain", True), ("take_turn", True)):
             classifier = VoiceInterruptionClassifier(client=self.make_client(result(choice)))
             decision = await classifier.classify("okay", {"overlap": True})
             self.assertEqual(decision.choice, choice)
             self.assertEqual(decision.takes_turn, takes_turn)
+
+    async def test_status_preserves_pending_request_and_cancel_is_distinct(self):
+        for choice in ("status", "cancel", "take_turn", "acknowledgment"):
+            client = self.make_client(result(choice))
+            decision = await VoiceInterruptionClassifier(client=client).classify(
+                "how much time?", {"lookup_pending": True, "last_user_text": "Hostel fees?", "overlap": True},
+            )
+            state = client.adecide.await_args.args[0]
+            self.assertTrue(state["lookup_pending"])
+            self.assertEqual(state["last_user_text"], "Hostel fees?")
+            self.assertEqual(decision.choice, choice)
+            self.assertEqual(decision.takes_turn, choice in {"cancel", "take_turn"})
+
+    async def test_status_requires_actual_pending_lookup(self):
+        for pending in (False, "true", None):
+            decision = await VoiceInterruptionClassifier(client=self.make_client(result("status"))).classify(
+                "How much time is the programme?", {"lookup_pending": pending},
+            )
+            self.assertEqual((decision.choice, decision.fallback_reason), ("uncertain", "no_pending_lookup"))
 
     async def test_short_answers_are_sent_and_not_filtered_by_text(self):
         for phrase in ("no", "what?", "yes", "okay"):

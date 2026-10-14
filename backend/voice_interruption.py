@@ -9,7 +9,7 @@ from langsmith import get_current_run_tree, traceable
 
 from Agent.jev import JevClient
 
-CHOICES = {"acknowledgment", "take_turn", "uncertain"}
+CHOICES = {"acknowledgment", "status", "cancel", "take_turn", "uncertain"}
 MAX_REQUEST_BYTES = 12_000
 MAX_UTTERANCE_BYTES = 2_000
 MAX_ASSISTANT_BYTES = 4_000
@@ -29,11 +29,18 @@ ACTION_QUESTION = {
         "including one-word answers. When `answer_requested` is null, infer intent "
         "from the conversation. Generated assistant text may include quoted or "
         "rhetorical questions and follow-ups not yet spoken; a question mark alone "
-        "does not mean the caller is answering a question. If ambiguous, choose uncertain."
+        "does not mean the caller is answering a question. When lookup_pending is true, "
+        "choose status for a question about the progress or remaining wait for the "
+        "original request, preserving that request. Distinguish this from questions "
+        "about a programme's duration or a new topic using last_user_text and history, "
+        "not keywords. Choose cancel for an explicit request to stop the current work "
+        "without replacing it. A replacement question takes a turn. If ambiguous, choose uncertain."
     ),
     "criteria": {
         "acknowledgment": "Clearly passive listening acknowledgment; no request or answer.",
-        "take_turn": "Question, correction, rejection, confusion, stop request, or answer, including yes/no/okay when answer_requested is true.",
+        "status": "While lookup_pending, asking about progress or wait for the original request, without changing or cancelling it.",
+        "cancel": "Explicitly stop or abandon the current request without supplying a replacement question.",
+        "take_turn": "New or replacement question, correction, rejection, confusion, or substantive answer, including yes/no/okay when answer_requested is true.",
         "uncertain": "Context does not establish a clearly passive acknowledgment.",
     },
 }
@@ -49,7 +56,7 @@ class InterruptionDecision:
 
     @property
     def takes_turn(self):
-        return self.choice != "acknowledgment"
+        return self.choice not in {"acknowledgment", "status"}
 
 
 def _short(value, byte_limit):
@@ -127,6 +134,7 @@ class VoiceInterruptionClassifier:
             "response_id": response_id,
             "utterance_id": utterance_id,
             "overlap": bool(context.get("overlap", False)),
+            "lookup_pending": context.get("lookup_pending") is True,
             "assistant_text_generated": _short(
                 context.get("assistant_text", ""), MAX_ASSISTANT_BYTES
             ),
@@ -176,6 +184,9 @@ class VoiceInterruptionClassifier:
             if answer.get("type") != "choice" or choice not in CHOICES:
                 return fallback("invalid_output")
             fallback_reason = None
+            if choice == "status" and not state["lookup_pending"]:
+                choice = "uncertain"
+                fallback_reason = "no_pending_lookup"
             if state["answer_requested"] and choice == "acknowledgment":
                 choice = "uncertain"
                 fallback_reason = "answer_requested"
