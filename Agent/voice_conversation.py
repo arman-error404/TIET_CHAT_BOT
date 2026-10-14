@@ -63,6 +63,7 @@ class VoiceConversation:
         self.agent = agent
         self.history = []
         self.lookups = {}
+        self.tasks = set()
         self.counter = 0
         self.turn = 0
         self.closed = False
@@ -181,11 +182,15 @@ class VoiceConversation:
             raise ValueError("Lookup must select actual unread sources")
 
     def _launch_lookup(self, job, language, source_ids=None):
+        if sum(not task.done() for task in self.tasks) >= 4:
+            raise ValueError("Too many active document jobs")
         job.language = language
         job.events.clear()
         job.error = ""
         job.status = "pending" if source_ids else "answering"
         job.task = asyncio.create_task(self._finish_lookup(job, source_ids))
+        self.tasks.add(job.task)
+        job.task.add_done_callback(self.tasks.discard)
         job.task.add_done_callback(lambda _: job.changed.set())
 
     async def _finish_lookup(self, job, source_ids):
@@ -324,6 +329,7 @@ class VoiceConversation:
                         job.task.cancel()
                         await asyncio.gather(job.task, return_exceptions=True)
                         job.evidence.clear()
+                        job.seen.clear()
                         job.events.clear()
                         self._remember("assistant", selection.reply)
                         yield {"type": "lookup_reply", "content": selection.reply, "action": "cancel"}
@@ -346,12 +352,17 @@ class VoiceConversation:
     async def aclose(self):
         self.closed = True
         self.turn += 1
-        tasks = [job.task for job in self.lookups.values() if job.task]
+        tasks = list(self.tasks)
         for job in self.lookups.values():
             job.status = "cancelled"
             job.changed.set()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        for job in self.lookups.values():
+            job.evidence.clear()
+            job.events.clear()
+            job.seen.clear()
+        self.tasks.clear()
         self.lookups.clear()
         self.history.clear()
