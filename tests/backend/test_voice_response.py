@@ -1,7 +1,7 @@
 import asyncio
 import base64
 import unittest
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 from sarvamai.types.audio_output import AudioOutput
 from sarvamai.types.audio_output_data import AudioOutputData
@@ -78,6 +78,40 @@ class BufferedTtsSocket(FakeTtsSocket):
 
 
 class VoiceResponseSynthesisTests(unittest.IsolatedAsyncioTestCase):
+    async def test_configuration_timeout_closes_socket_before_generation_starts(self):
+        for audio_format in (BROWSER_AUDIO, PHONE_AUDIO):
+            with self.subTest(format=audio_format.output_encoding):
+                tts = FakeTtsSocket()
+                cancelled = asyncio.Event()
+
+                async def configure(**_kwargs):
+                    try:
+                        await asyncio.Event().wait()
+                    finally:
+                        cancelled.set()
+
+                tts.configure.side_effect = configure
+                tts.recv = AsyncMock(wraps=tts.recv)
+                connection = FakeConnection(tts)
+                connection.__aexit__ = AsyncMock()
+                client = FakeSarvamClient(tts)
+                client.text_to_speech_streaming.connect = lambda **_: connection
+                producer, send_audio, send_json = AsyncMock(), AsyncMock(), AsyncMock()
+
+                with patch("backend.voice_response.TTS_CONFIGURATION_TIMEOUT_SECONDS", 0.01):
+                    with self.assertRaises(TimeoutError):
+                        await asyncio.wait_for(synthesize_response(
+                            VoiceResponse(7, "en-IN"), client, send_json, send_audio,
+                            lambda _: None, producer, audio_format=audio_format,
+                        ), 1)
+
+                self.assertTrue(cancelled.is_set())
+                connection.__aexit__.assert_awaited_once()
+                producer.assert_not_awaited()
+                tts.recv.assert_not_awaited()
+                send_audio.assert_not_awaited()
+                send_json.assert_not_awaited()
+
     async def test_one_slot_queue_accepts_a_complete_progress_utterance(self):
         response = VoiceResponse(7, "en-IN", text_queue=asyncio.Queue(maxsize=1))
         # A reply writer must not wait for a second slot just to enqueue its flush.

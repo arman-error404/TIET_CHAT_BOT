@@ -15,6 +15,7 @@ from sarvamai.types.audio_output import AudioOutput
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 2
+TTS_CONFIGURATION_TIMEOUT_SECONDS = 15
 
 
 @dataclass(frozen=True)
@@ -91,10 +92,13 @@ async def synthesize_response(response, client, send_json, send_audio, on_audio,
     completions = deque()
     try:
         tts = await asyncio.wait_for(connection.__aenter__(), timeout=15)
-        await tts.configure(
-            target_language_code=response.language, speaker="shubh",
-            output_audio_codec=audio_format.output_encoding,
-            speech_sample_rate=audio_format.output_sample_rate,
+        await asyncio.wait_for(
+            tts.configure(
+                target_language_code=response.language, speaker="shubh",
+                output_audio_codec=audio_format.output_encoding,
+                speech_sample_rate=audio_format.output_sample_rate,
+            ),
+            timeout=TTS_CONFIGURATION_TIMEOUT_SECONDS,
         )
 
         async def convert(text):
