@@ -10,9 +10,12 @@ from Agent.test_batch_pageindex import batch_store, paths_for, selection_for
 from Agent.test_graph import make_agent
 
 
-def query(paths, content=""):
+def query(paths, content="", acknowledgment=None):
+    arguments = selection_for(paths)
+    if acknowledgment is not None:
+        arguments = {"acknowledgment": acknowledgment, **arguments}
     return AIMessageChunk(content=content, tool_call_chunks=[{
-        "name": "read_pageindex", "args": json.dumps(selection_for(paths)),
+        "name": "read_pageindex", "args": json.dumps(arguments),
         "id": "read-batch", "index": 0,
     }])
 
@@ -62,6 +65,48 @@ class NormalLLMTests(unittest.TestCase):
     def agent(self, script):
         model = ScriptedModel(script)
         return NormalLLMAgent(self.store, model=model), model
+
+    def test_voice_acknowledgment_arrives_before_lookup_arguments_finish(self):
+        acknowledgment = "I'll check the scholarship criteria for you."
+        events = []
+
+        def chunks():
+            yield AIMessageChunk(content="", tool_call_chunks=[{
+                "name": "read_pageindex", "args": '{"acknowledgment":' + json.dumps(acknowledgment),
+                "id": "read-batch", "index": 0,
+            }])
+            self.assertEqual(events, [{"type": "lookup_acknowledgment", "content": acknowledgment}])
+            agent.index.read.assert_not_called()
+            yield AIMessageChunk(content="", tool_call_chunks=[{
+                "name": None, "args": ',"source_ids":' + json.dumps(selection_for(self.paths)["source_ids"]) + '}',
+                "id": None, "index": 0,
+            }])
+
+        agent, model = self.agent([chunks(), [spoken_reply("The verified answer.")]])
+        with patch.object(agent.index, "read", wraps=agent.index.read):
+            message, result = agent.run("Scholarships?", [], voice=True, emit=events.append)
+        self.assertEqual(len(model.calls), 2)
+        self.assertEqual(len(result.evidence), 6)
+        self.assertEqual(message.content, "The verified answer.")
+        self.assertEqual(len([event for event in events if event["type"] == "lookup_acknowledgment"]), 1)
+
+    def test_lookup_acknowledgment_is_voice_only_and_once_per_turn(self):
+        first = [{**self.paths[0], "source_ids": self.paths[0]["source_ids"][:1]}]
+        second = [{**self.paths[0], "source_ids": self.paths[0]["source_ids"][1:]}]
+        for voice, expected in ((False, []), (True, ["I'll check the rules."])):
+            agent, model = self.agent([
+                [query(first, acknowledgment="I'll check the rules.")],
+                [query(second, acknowledgment="I'll check more rules.")],
+                [spoken_reply("The final answer.")],
+            ])
+            events = []
+            message, _result = agent.run("Rules?", [], voice=voice, emit=events.append)
+            self.assertEqual([event["content"] for event in events if event["type"] == "lookup_acknowledgment"], expected)
+            self.assertEqual(len(model.calls), 3)
+            self.assertEqual(message.content, "The final answer.")
+            first_properties = model.calls[0][2][0]["function"]["parameters"]["properties"]
+            self.assertEqual("acknowledgment" in first_properties, voice)
+            self.assertNotIn("acknowledgment", model.calls[1][2][0]["function"]["parameters"]["properties"])
 
     def test_reply_reaches_speech_before_model_finishes(self):
         events = []
