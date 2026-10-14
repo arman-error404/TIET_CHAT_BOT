@@ -7,6 +7,7 @@ import logging
 import re
 import struct
 import wave
+from collections import deque
 from dataclasses import dataclass, field
 
 from sarvamai.types.audio_output import AudioOutput
@@ -14,6 +15,7 @@ from sarvamai.types.audio_output import AudioOutput
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 2
+_FLUSH_TEXT = object()
 
 
 def _has_alphanumeric_text(text: str) -> bool:
@@ -46,10 +48,13 @@ class VoiceResponse:
     def __post_init__(self):
         self.playable.set()
 
-    async def put_text(self, text):
+    async def put_text(self, text, *, flush=False):
         # Bound token size as well as queue length, including oversized tool output.
         for offset in range(0, len(text), 400):
             await self.text_queue.put(text[offset:offset + 400])
+        if flush:
+            # Flush a complete progress utterance without ending this response.
+            await self.text_queue.put(_FLUSH_TEXT)
 
     async def cancel(self):
         # Invalidate before awaiting: a collector already holding audio cannot send it.
@@ -76,6 +81,7 @@ async def synthesize_response(response, client, send_json, send_audio, on_audio,
         model="bulbul:v3", send_completion_event="true",
     )
     children = []
+    completions = deque()
     try:
         tts = await asyncio.wait_for(connection.__aenter__(), timeout=15)
         await tts.configure(
@@ -93,13 +99,19 @@ async def synthesize_response(response, client, send_json, send_audio, on_audio,
             buffer = ""
             while not response.cancelled:
                 token = await response.text_queue.get()
-                if token is None:
+                if token is None or token is _FLUSH_TEXT:
                     if _has_alphanumeric_text(buffer):
                         await convert(buffer.strip())
+                    buffer = ""
                     await response.playable.wait()
                     if not response.cancelled:
+                        # Sarvam emits a final event for each flush. Only the
+                        # terminal flush completes the browser/phone response.
+                        completions.append(token is None)
                         await tts.flush()
-                    return
+                    if token is None:
+                        return
+                    continue
                 buffer += token
                 while buffer:
                     boundary = re.search(r"[.!?।]\s", buffer)
@@ -143,6 +155,8 @@ async def synthesize_response(response, client, send_json, send_audio, on_audio,
                             audio_format.output_sample_rate,
                         ))
                 elif type(event).__name__ == "EventResponse" and event.data.event_type == "final":
+                    if completions and not completions.popleft():
+                        continue
                     await send_json({"type": "tts_done", "response_id": response.response_id})
                     return
                 elif type(event).__name__ == "ErrorResponse":

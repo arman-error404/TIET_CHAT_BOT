@@ -664,6 +664,44 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn({"type": "agent_done", "response_id": 1, "full_content": "The verified hostel fees."}, self.browser.sent_json)
             self.assertEqual([event["content"] for event in self.browser.sent_json if event["type"] == "agent_token"], ["The verified hostel fees."])
 
+    async def test_short_lookup_acknowledgment_flushes_provider_before_answer(self):
+        release = asyncio.Event()
+
+        class BufferedTts(AutoTts):
+            def __init__(self):
+                super().__init__()
+                self.buffer = ""
+
+            async def speak(self, text):
+                self.buffer += text
+
+            async def finish(self):
+                if self.buffer:
+                    await super().speak(self.buffer)
+                    self.buffer = ""
+                await super().finish()
+
+        class LookupAgent(RecordingAgent):
+            async def astream(self, text, **kwargs):
+                yield {"type": "lookup_acknowledgment", "content": "Let me check"}
+                await release.wait()
+                yield {"type": "token", "content": "Verified answer."}
+                yield {"type": "done", "full_content": "Verified answer."}
+
+        self.client.text_to_speech_streaming = OwnedStreamingService(BufferedTts)
+        self.agent = LookupAgent()
+        await self.start(initial=False)
+        await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+        await self.browser.wait_for(lambda: bool(self.browser.sent_audio))
+        self.assertFalse(any(event["type"] in {"agent_done", "tts_done"} for event in self.browser.sent_json))
+        tts = self.client.text_to_speech_streaming.connections[0].socket
+        tts.flush.assert_awaited_once()
+        release.set()
+        await self.browser.event("tts_done", 1)
+        self.assertEqual(tts.flush.await_count, 2)
+        self.assertEqual(len(self.browser.sent_audio), 2)
+        self.assertEqual([event["full_content"] for event in self.browser.sent_json if event["type"] == "agent_done"], ["Verified answer."])
+
     async def test_lookup_progress_is_once_per_turn_and_previous_phrase_is_call_scoped(self):
         phrases = ["I'll check the hostel fees", "I'll look up the meal charges."]
 

@@ -205,7 +205,7 @@ async def run_voice_session(
                         # source selection and retrieval are still in progress.
                         speech = content + ("" if content.endswith((".", "!", "?", "।")) else ".") + " "
                         owner.generated_text = (owner.generated_text + speech)[-6000:]
-                        await owner.put_text(speech)
+                        await owner.put_text(speech, flush=True)
                     elif event.get("type") == "token":
                         content = event.get("content", "")
                         answer_text = (answer_text + content)[-6000:]
