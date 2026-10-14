@@ -109,6 +109,10 @@ Graph and endpoint checks verified provider selection, preserved context, voice 
 The live gateway accepted strict reply and source-selection schemas against synthetic documents, using one call for a greeting and two calls for a six-source answer.
 Real-corpus checks on 2026-10-14 passed for a greeting, scholarships, and bachelor's/master's programmes, using one, two, and two calls respectively with no rejected selections.
 First reply text arrived at approximately 1.86, 3.38, and 3.17 seconds respectively, and each streamed reply matched the completed answer.
-The 160 agent/backend tests and Ruff checks passed after the real-corpus follow-up fixes.
-Microphone input, real TTS audio, browser playback, and comparative audible latency measurements remain unverified.
+The full local suite passed with 201 Python tests, 9 frontend tests, and Ruff.
+Coverage includes synchronous and asynchronous SDK streaming, graph-to-TTS progress delivery, cancellation, and a signed Twilio WebSocket mock proving lookup audio is queued before answer generation.
+Live OpenRouter checks against generated `batch_store` fixtures covered a greeting with no acknowledgment and four two-call lookups in English, a varied English follow-up, Hindi, and Punjabi, with no invalid selections.
+Lookup progress arrived at 1.819 to 2.100 seconds, ahead of first answer text at 3.924 to 4.058 seconds.
+Separate Sarvam probes returned synthetic English, Hindi, and Punjabi acknowledgment audio before answer release, with first audio arriving 0.828, 0.643, and 0.509 seconds after TTS start respectively.
+These separate provider probes do not verify integrated microphone input, real phone or browser playback, or comparative audible latency.
 Evaluate warm and cold calls using the same corpus, question, conversation, and speech settings before claiming faster responses or promoting the default.
