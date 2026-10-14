@@ -18,7 +18,8 @@ For a voice question, Luna returns one structured action:
   "action": "lookup",
   "reply": "I'll check the scholarship eligibility and amounts.",
   "source_ids": ["actual_source_id"],
-  "lookup_id": null
+  "lookup_id": null,
+  "lookup_ids": []
 }
 ```
 
@@ -32,10 +33,11 @@ The model runs when a message or result needs processing; it is not continuously
 | `lookup` | Speak a short notice and start a source batch. |
 | `wait` | Answer a status question and keep the existing job. |
 | `resume` | Return to a pending or completed lookup. |
-| `cancel` | Explicitly stop the selected lookup and discard its result. |
+| `cancel` | Explicitly stop one or several named lookups and discard their results. |
 
 Luna writes the action first, allowing the application to distinguish streamed answer text from a short notice.
 Only lookup actions contain source IDs; actions managing an existing lookup name its ID.
+Cancellation can name up to four lookup IDs in one action, including every job when the caller asks to stop all searches.
 The prompt requires natural phrasing in the caller's language and forbids invented facts or remaining-time estimates.
 
 ## Calls, latency, and topic changes
@@ -55,13 +57,16 @@ A language change adds a rephrasing call using saved evidence.
 Explicit cancellation invalidates the job before cleanup, so late results cannot become speech.
 
 Each call retains at most four bounded lookup results and answer streams.
+When all job slots are busy, Scout gives a short reply in the caller's language and preserves the existing searches.
 Only completed jobs may be evicted; returning to an evicted topic requires a fresh lookup.
 Hangup cancels all remaining jobs and clears the call's evidence and conversation.
+Accepted caller messages enter call history before speech setup, and each lookup saves the context needed to answer its original question.
 
 ## Source and request limits
 
 A batch contains at most six source IDs across three document roots.
 The backend validates IDs and rereads, derives branches, preserves whole source chunks, and reports omissions rather than inventing missing information.
+Missing-source warnings persist until those sources are actually read.
 A lookup permits two source batches.
 Defaults are 15 seconds per operation, 45 seconds per spoken turn/background job, and 32,000 bytes of evidence per lookup.
 Catalogs and complete model requests are capped at 96,000 and 160,000 bytes.
@@ -90,13 +95,18 @@ Other providers retain their existing contextual pending-status handling.
 Optional speculative pause retains audio for a possible resume.
 Response and utterance IDs reject stale audio, decoding callbacks, and playback feedback after cancellation.
 Browser voice uses protocol 2, PCM16 input at 16 kHz, and mono WAV output at 22,050 Hz.
+Speech detection alone does not discard browser playback; permanent cancellation follows the server's response cancellation event.
+Microphone uploads are capped at 64 KiB of pending data; a stalled connection ends with a reconnect message instead of replaying old speech.
+TTS connection and configuration each have a 15-second deadline.
 Twilio uses raw mono mu-law at 8 kHz and preserves its marked-segment pacing and clear-on-cancel behavior.
+Phone speculative pause stops new sends immediately and confirms the pause after submitted audio has drained.
 Deploy frontend and backend together.
 
 ## Phone calls
 
 Twilio bidirectional Media Streams connects to the shared voice session through signed HTTPS/WSS routes.
 Only the configured mobile is allowed, and outbound dialing is an explicit local command.
+Webhook bodies are read incrementally with a size limit and deadline before form signature validation.
 Caller ID limits routing; it is not authentication for sensitive actions.
 Account streaming access, recipient verification, and India geographic permissions must be checked on the actual account.
 Current trial restrictions and India requirements are documented by [Twilio](https://www.twilio.com/docs/usage/trials/try-out-voice#blocked-verbs) and its [India calling guidelines](https://www.twilio.com/en-us/guidelines/in/voice).
