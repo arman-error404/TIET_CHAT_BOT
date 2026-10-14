@@ -6,6 +6,7 @@ The frontend talks to FastAPI; the backend keeps model and speech credentials pr
 ## Conversation and document lookup
 
 Normal LLM uses GPT-6 Luna through OpenRouter for both source selection and answers.
+Luna chat requests explicitly use `service_tier="fast"`, OpenRouter's alias for priority processing.
 The first call sees the nested catalog, including selectable source IDs at every depth.
 It can select Hostel M directly without separate calls to open Hostels and Boys' Hostels first.
 Only actual returned document text supports factual answers; catalog summaries are navigation hints.

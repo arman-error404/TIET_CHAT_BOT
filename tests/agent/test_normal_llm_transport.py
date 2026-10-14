@@ -2,6 +2,7 @@
 
 import json
 import unittest
+from unittest.mock import patch
 
 import httpx
 
@@ -18,13 +19,15 @@ class LunaTransportFixture:
         self.store = batch_store()
         self.http = httpx.Client(transport=httpx.MockTransport(self.respond))
         self.ahttp = httpx.AsyncClient(transport=httpx.MockTransport(self.respond))
-        model = OpenRouterChatOpenAI(
-            model="openai/gpt-6-luna", api_key="luna-test-secret",
-            base_url="https://openrouter.ai/api/v1", reasoning_effort="none",
-            streaming=True, stream_usage=True, max_retries=0,
-            http_client=self.http, http_async_client=self.ahttp,
-        )
-        self.agent = NormalLLMAgent(self.store, model=model)
+        def client(**kwargs):
+            return OpenRouterChatOpenAI(
+                **kwargs, http_client=self.http, http_async_client=self.ahttp,
+            )
+
+        with patch.dict("os.environ", {"OPENROUTER_API_KEY": "luna-test-secret"}), patch(
+            "Agent.normal_llm.OpenRouterChatOpenAI", side_effect=client,
+        ):
+            self.agent = NormalLLMAgent(self.store)
 
     def respond(self, request):
         body = json.loads(request.content)
@@ -64,6 +67,7 @@ class LunaTransportFixture:
         for index, body in enumerate(self.requests):
             case.assertEqual(body["model"], "openai/gpt-6-luna")
             case.assertEqual(body["reasoning_effort"], "none")
+            case.assertEqual(body["service_tier"], "fast")
             if index == 0:
                 case.assertEqual(body["tools"][0]["function"]["name"], "read_pageindex")
                 case.assertEqual(body["tools"][1]["function"]["name"], "reply")

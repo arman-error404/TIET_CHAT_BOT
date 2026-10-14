@@ -129,6 +129,7 @@ class Agent:
             )
         self.llm = ChatOpenAI(
             model=model,
+            service_tier="fast" if model == "openai/gpt-6-luna" else None,
             api_key=os.getenv("OPENROUTER_API_KEY", ""),
             base_url="https://openrouter.ai/api/v1",
             temperature=temperature,
