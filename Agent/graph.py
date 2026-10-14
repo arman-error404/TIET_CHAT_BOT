@@ -671,6 +671,12 @@ class Agent:
         """Release a finished phone conversation without affecting other threads."""
         await self.runnable.checkpointer.adelete_thread(thread_id)
 
+    def conversation_session(self):
+        """Give each Luna voice call independent conversation and lookup ownership."""
+        from .voice_conversation import VoiceConversation
+
+        return VoiceConversation(self._normal_agent())
+
     async def aclose(self):
         for retriever in self.retrievers.values():
             await retriever.client.aclose()

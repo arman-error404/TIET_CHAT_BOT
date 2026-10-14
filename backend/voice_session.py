@@ -76,6 +76,8 @@ async def run_voice_session(
     language = VoiceLanguage()
     activity = activity_factory()
     thread_id = str(uuid.uuid4())
+    factory = getattr(voice_agent, "conversation_session", None)
+    conversation = factory() if retrieval_provider == "llm_batch" and callable(factory) else None
 
     def owns(owner):
         return response is owner and not owner.cancelled
@@ -204,11 +206,25 @@ async def run_voice_session(
             if previous_lookup_acknowledgment:
                 turn_config["previous_lookup_acknowledgment"] = previous_lookup_acknowledgment
             try:
-                async for event in voice_agent.astream(text, config={"configurable": turn_config}):
+                stream = (conversation.astream(text, language=response_language) if conversation
+                          else voice_agent.astream(text, config={"configurable": turn_config}))
+                async for event in stream:
                     if not owns(owner):
                         return
                     activity.touch()
-                    if event.get("type") == "lookup_acknowledgment" and not acknowledged:
+                    if event.get("type") == "lookup_reply":
+                        content = event.get("content", "").strip()
+                        owner.lookup_pending = event.get("action") in {"lookup", "wait", "resume"}
+                        owner.generated_text = (owner.generated_text + content + " ")[-6000:]
+                        await emit("agent_progress", owner, content=content)
+                        await owner.put_text(content + " ", flush=True)
+                    elif event.get("type") == "lookup_pending":
+                        owner.lookup_pending = True
+                    elif event.get("type") == "lookup_ready":
+                        # Evidence is ready, but the answer model may still be
+                        # running. Keep conversational routing until speech starts.
+                        pass
+                    elif event.get("type") == "lookup_acknowledgment" and not acknowledged:
                         content = event.get("content", "")
                         if not isinstance(content, str) or not content.strip() or len(content) > 180:
                             continue
@@ -364,6 +380,12 @@ async def run_voice_session(
         text = " ".join(fragments)
         if not text:
             return
+        if conversation and (not enabled or not owner or not owns(owner)
+                             or owner.lookup_pending or overlap_lookup_pending):
+            # Luna interprets the new utterance with job state in one main-model
+            # call. Replacing speech detaches its lookup subscriber, not its job.
+            await accept_turn(text, detected_language, detected_confidence)
+            return
         if owner and owns(owner) and (enabled or owner.lookup_pending or overlap_lookup_pending) and overlap_response_id == owner.response_id:
             activity.interruption_pending = True
             activity.touch()
@@ -425,7 +447,7 @@ async def run_voice_session(
                         if speculative_pause:
                             schedule_grace(utterance_id)
                     await emit("vad_speech_start", response, utterance_id=utterance_id, lookup_pending=pending_lookup)
-                    if not enabled and not pending_lookup:
+                    if not enabled and not pending_lookup and conversation is None:
                         await cancel_response()
                 elif event_type == "RealtimeVadSpeechEnd":
                     activity.user_speaking = False
@@ -581,6 +603,8 @@ async def run_voice_session(
         await asyncio.gather(*tasks, return_exceptions=True)
         if response:
             await response.cancel()
+        if conversation:
+            await conversation.aclose()
         if classifier:
             try:
                 await asyncio.wait_for(classifier.aclose(), timeout=2)

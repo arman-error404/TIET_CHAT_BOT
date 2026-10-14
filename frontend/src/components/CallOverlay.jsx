@@ -322,6 +322,12 @@ const startAudioCapture = useCallback((stream, ws) => {
             decisionPending = false;
             playback.resume(msg.response_id, msg.utterance_id);
             break;
+          case "agent_progress":
+            if (!playback.accepts(msg.response_id)) break;
+            setCallMessages((messages) => [...messages, {
+              id: crypto.randomUUID(), role: "assistant", text: msg.content,
+            }]);
+            break;
           case "agent_token":
             if (!playback.accepts(msg.response_id) || !assistantMsgId) break;
             {

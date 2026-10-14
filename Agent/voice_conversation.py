@@ -170,6 +170,8 @@ class VoiceConversation:
             if not job or job.status != "ready" or job.batches >= 2:
                 raise ValueError("Only a ready lookup may request a second source batch")
         else:
+            if any(key not in self.agent.index.source_ids for key in selection.source_ids):
+                raise ValueError("Lookup selected an unknown source")
             if len(self.lookups) >= 4:
                 finished = next((key for key, item in self.lookups.items() if item.status != "pending"), None)
                 if finished is None:
@@ -198,18 +200,21 @@ class VoiceConversation:
             for _ in range(3):
                 text = ""
                 selection = None
-                async for event in self._request(
-                    question, language, focus,
-                    final=bool(focus and (focus.batches >= 2 or focus.status == "failed")),
-                ):
-                    if turn != self.turn or self.closed:
-                        return
-                    if event["type"] == "_turn":
-                        selection = event["turn"]
-                    else:
-                        text += event.get("content", "")
-                        yield event
-                self._remember("assistant", text)
+                try:
+                    async for event in self._request(
+                        question, language, focus,
+                        final=bool(focus and (focus.batches >= 2 or focus.status == "failed")),
+                    ):
+                        if turn != self.turn or self.closed:
+                            return
+                        if event["type"] == "_turn":
+                            selection = event["turn"]
+                        else:
+                            text += event.get("content", "")
+                            yield event
+                finally:
+                    if text and not self.closed:
+                        self._remember("assistant", text)
                 if selection.action == "reply":
                     yield {"type": "done", "full_content": text}
                     return

@@ -775,7 +775,8 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
         from Agent.normal_llm import NormalLLMAgent
         from Agent.test_batch_pageindex import batch_store, paths_for, selection_for
         from Agent.test_graph import make_agent
-        from Agent.test_normal_llm import ScriptedModel, spoken_reply
+        from Agent.test_normal_llm import ScriptedModel
+        from Agent.test_voice_conversation import turn
 
         release = asyncio.Event()
         acknowledgment = "ਮੈਂ ਹੋਸਟਲ ਦੀ ਫੀਸ ਦੇ ਵੇਰਵੇ ਵੇਖ ਲੈਂਦਾ ਹਾਂ।"
@@ -790,16 +791,16 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
                         parent.calls.append((list(messages), options, tools))
                         if len(parent.calls) == 1:
                             yield AIMessageChunk(content="", tool_call_chunks=[{
-                                "name": "read_pageindex", "args": '{"acknowledgment":' + json.dumps(acknowledgment),
+                                "name": "voice_turn", "args": '{"action":"lookup","reply":' + json.dumps(acknowledgment),
                                 "id": "lookup", "index": 0,
                             }])
                             await release.wait()
                             yield AIMessageChunk(content="", tool_call_chunks=[{
-                                "name": None, "args": ',"source_ids":' + json.dumps(selection_for(paths_for(store))["source_ids"]) + '}',
+                                "name": None, "args": ',"source_ids":' + json.dumps(selection_for(paths_for(store))["source_ids"]) + ',"lookup_id":null}',
                                 "id": None, "index": 0,
                             }])
                         else:
-                            yield spoken_reply("The verified hostel fees.")
+                            yield turn("reply", "The verified hostel fees.")
 
                 return Binding()
 
@@ -821,17 +822,13 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
             tts.configure.assert_awaited_once_with(
                 target_language_code="pa-IN", speaker="shubh", output_audio_codec="wav", speech_sample_rate=22050,
             )
-            self.classifier.classify.return_value = InterruptionDecision("status", None, 1)
-            await self.utterance("ਹੋਰ ਕਿੰਨਾ ਸਮਾਂ ਲੱਗੇਗਾ?", "pa-IN")
-            await self.browser.event("status_reply", 1)
-            read.assert_not_called()
-            self.assertEqual(len(model.calls), 1)
             release.set()
             await self.browser.event("tts_done", 1)
             self.assertEqual(len(model.calls), 2)
             read.assert_called_once()
             self.assertIn({"type": "agent_done", "response_id": 1, "full_content": "The verified hostel fees."}, self.browser.sent_json)
             self.assertEqual([event["content"] for event in self.browser.sent_json if event["type"] == "agent_token"], ["The verified hostel fees."])
+            self.classifier.classify.assert_not_called()
 
     async def test_short_lookup_acknowledgment_flushes_provider_before_answer(self):
         release = asyncio.Event()

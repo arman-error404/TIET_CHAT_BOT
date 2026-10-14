@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import patch
 
 from langchain_core.messages import AIMessageChunk
+import httpx
 
 from Agent.normal_llm import NormalLLMAgent
 from Agent.test_batch_pageindex import batch_store
@@ -200,3 +201,65 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await anext(stream), {"type": "token", "content": "Hello"})
         remaining = [event async for event in stream]
         self.assertEqual(remaining[-1]["full_content"], "Hello there.")
+
+    async def test_native_sdk_strict_contract_and_streamed_reply(self):
+        from Agent.models import OpenRouterChatOpenAI
+
+        requests = []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            response = (turn("lookup", "I'll check.", self.sources[:1]) if len(requests) == 1
+                        else turn("reply", "Verified answer."))
+            args = response.tool_call_chunks[0]["args"]
+            cut = args.index("reply") + 12
+            chunks = [{"choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "id": "voice", "type": "function",
+                "function": {"name": "voice_turn", "arguments": args[:cut]},
+            }]}, "finish_reason": None}]}, {"choices": [{"index": 0, "delta": {"tool_calls": [{
+                "index": 0, "function": {"arguments": args[cut:]},
+            }]}, "finish_reason": None}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}]}]
+            return httpx.Response(200, text="".join(f"data: {json.dumps(chunk)}\n\n" for chunk in chunks)
+                                  + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            model = OpenRouterChatOpenAI(model="openai/gpt-6-luna", api_key="fixture-only",
+                                        base_url="https://openrouter.ai/api/v1", streaming=True,
+                                        http_async_client=client, max_retries=0)
+            self.agent.model = model
+            events = await self.collect("Scholarships?")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(events[-1]["full_content"], "Verified answer.")
+        self.assertEqual("".join(event["content"] for event in events if event["type"] == "token"), "Verified answer.")
+        schema = requests[0]["tools"][0]["function"]
+        self.assertTrue(schema["strict"])
+        self.assertEqual(schema["parameters"]["required"], ["action", "reply", "source_ids", "lookup_id"])
+        self.assertEqual(requests[0]["tool_choice"], {"type": "function", "function": {"name": "voice_turn"}})
+        self.assertIn("actual", requests[1]["messages"][1]["content"])
+
+    async def test_new_factual_topic_has_independent_lookup(self):
+        await self.start_held_lookup()
+        await self.detach()
+        # Let the old read complete while the new question selects other sources.
+        self.release.set()
+        self.script(turn("lookup", "I'll check hostel details.", self.sources[2:4]),
+                    turn("reply", "Hostel answer."))
+        events = await self.collect("Hostels?")
+        self.assertEqual(events[-1]["full_content"], "Hostel answer.")
+        self.assertEqual(len(self.conversation.lookups), 2)
+        self.assertEqual(self.conversation.lookups["1"].question, "Scholarships?")
+        self.assertEqual(self.conversation.lookups["2"].question, "Hostels?")
+        self.assertNotEqual(self.conversation.lookups["1"].seen, self.conversation.lookups["2"].seen)
+
+    async def test_read_timeout_has_no_late_evidence(self):
+        self.agent.timeout = 0.01
+        await self.start_held_lookup()
+        # The lookup may already have timed out by the time the main call resumes.
+        self.script(turn("reply", "I couldn't verify that information."))
+        events = await asyncio.wait_for(self.first, 1)
+        self.release.set()
+        await asyncio.sleep(0.02)
+        self.assertEqual(self.job.status, "failed")
+        self.assertEqual(self.job.evidence, [])
+        self.assertEqual(events[-1]["full_content"], "I couldn't verify that information.")
