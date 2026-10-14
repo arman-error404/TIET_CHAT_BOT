@@ -108,6 +108,36 @@ class NormalLLMTests(unittest.TestCase):
             self.assertEqual("acknowledgment" in first_properties, voice)
             self.assertNotIn("acknowledgment", model.calls[1][2][0]["function"]["parameters"]["properties"])
 
+    def test_acknowledgment_waits_for_complete_escaped_string_in_any_field_order(self):
+        agent, _model = self.agent([])
+        text = 'ਮੈਂ "ਫੀਸ" ਦੇ ਵੇਰਵੇ ਵੇਖਦਾ ਹਾਂ। 😃'
+        for arguments in (
+            json.dumps({"acknowledgment": text, "source_ids": []}),
+            json.dumps({"source_ids": [], "acknowledgment": text}),
+        ):
+            acknowledged = False
+            events = []
+            for offset in range(1, len(arguments) + 1):
+                chunk = AIMessageChunk(content="", tool_call_chunks=[{
+                    "name": "read_pageindex", "args": arguments[:offset], "id": "read", "index": 0,
+                }])
+                if not acknowledged:
+                    acknowledged = agent._emit_lookup_acknowledgment(chunk, events.append)
+                if events:
+                    self.assertEqual(events, [{"type": "lookup_acknowledgment", "content": text}])
+                    events[0]["content"].encode("utf-8")
+            self.assertTrue(acknowledged)
+
+    def test_invalid_acknowledgments_do_not_reject_valid_source_reads(self):
+        for text in (None, 12, [], " ", "x" * 181, "\ud800"):
+            agent, _model = self.agent([
+                [query(self.paths[:1], acknowledgment=text)], [spoken_reply("Answer.")],
+            ])
+            events = []
+            _reply, result = agent.run("Fees?", [], voice=True, emit=events.append)
+            self.assertEqual(result.history[0]["action"], "read_sources")
+            self.assertFalse(any(event["type"] == "lookup_acknowledgment" for event in events))
+
     def test_reply_reaches_speech_before_model_finishes(self):
         events = []
 

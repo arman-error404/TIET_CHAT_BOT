@@ -54,6 +54,7 @@ async def voice_pipeline(websocket: WebSocket, voice_agent, retrieval_provider="
     detected_language = None
     detected_confidence = None
     last_user_text = ""
+    previous_lookup_acknowledgment = ""
     recent_history = []
     response_lock = asyncio.Lock()
     background_tasks = set()
@@ -171,6 +172,7 @@ async def voice_pipeline(websocket: WebSocket, voice_agent, retrieval_provider="
                 activity.touch()
 
         async def producer():
+            nonlocal previous_lookup_acknowledgment
             if not accepted:
                 owner.generated_text = text[-6000:]
                 await owner.put_text(text)
@@ -179,16 +181,35 @@ async def voice_pipeline(websocket: WebSocket, voice_agent, retrieval_provider="
             activity.answering = True
             activity.touch()
             completed = False
+            acknowledged = False
+            answer_text = ""
+            turn_config = {
+                "thread_id": thread_id, "response_language": response_language,
+                "retrieval_provider": retrieval_provider,
+            }
+            if previous_lookup_acknowledgment:
+                turn_config["previous_lookup_acknowledgment"] = previous_lookup_acknowledgment
             try:
-                async for event in voice_agent.astream(text, config={"configurable": {
-                    "thread_id": thread_id, "response_language": response_language,
-                    "retrieval_provider": retrieval_provider,
-                }}):
+                async for event in voice_agent.astream(text, config={"configurable": turn_config}):
                     if not owns(owner):
                         return
                     activity.touch()
-                    if event.get("type") == "token":
+                    if event.get("type") == "lookup_acknowledgment" and not acknowledged:
                         content = event.get("content", "")
+                        if not isinstance(content, str) or not content.strip() or len(content) > 180:
+                            continue
+                        content = content.strip()
+                        acknowledged = True
+                        previous_lookup_acknowledgment = content
+                        await emit("agent_progress", owner, content=content)
+                        # Complete the sentence boundary so TTS can send it while
+                        # source selection and retrieval are still in progress.
+                        speech = content + ("" if content.endswith((".", "!", "?", "।")) else ".") + " "
+                        owner.generated_text = (owner.generated_text + speech)[-6000:]
+                        await owner.put_text(speech)
+                    elif event.get("type") == "token":
+                        content = event.get("content", "")
+                        answer_text = (answer_text + content)[-6000:]
                         owner.generated_text = (owner.generated_text + content)[-6000:]
                         await emit("agent_token", owner, content=content)
                         await owner.put_text(content)
@@ -198,7 +219,7 @@ async def voice_pipeline(websocket: WebSocket, voice_agent, retrieval_provider="
                         recent_history.append({"role": "assistant", "text": owner.generated_text[-800:]})
                         del recent_history[:-6]
                 if not completed and owns(owner):
-                    await emit("agent_done", owner, full_content=owner.generated_text)
+                    await emit("agent_done", owner, full_content=answer_text)
                 await owner.text_queue.put(None)
             finally:
                 if owns(owner):

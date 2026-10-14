@@ -592,9 +592,9 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
         for item in reversed(self.patches):
             item.stop()
 
-    async def start(self, initial=True):
+    async def start(self, initial=True, provider="decisions"):
         await self.browser.command("start_call", protocol_version=2, thread_id="voice-test")
-        self.task = asyncio.create_task(voice_pipeline_module.voice_pipeline(self.browser, self.agent))
+        self.task = asyncio.create_task(voice_pipeline_module.voice_pipeline(self.browser, self.agent, provider))
         await self.browser.event("voice_ready")
         if initial:
             await self.stt.event("RealtimeTranscriptFinal", "What are the hostel fees?")
@@ -604,6 +604,121 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.stt.event("RealtimeVadSpeechStart")
         await self.stt.event("RealtimeVadSpeechEnd")
         await self.stt.event("RealtimeTranscriptFinal", text, language)
+
+    async def test_lookup_speech_starts_before_source_arguments_and_answer_finish(self):
+        from langchain_core.messages import AIMessageChunk
+
+        from Agent.normal_llm import NormalLLMAgent
+        from Agent.test_batch_pageindex import batch_store, paths_for, selection_for
+        from Agent.test_graph import make_agent
+        from Agent.test_normal_llm import ScriptedModel, spoken_reply
+
+        release = asyncio.Event()
+        acknowledgment = "ਮੈਂ ਹੋਸਟਲ ਦੀ ਫੀਸ ਦੇ ਵੇਰਵੇ ਵੇਖ ਲੈਂਦਾ ਹਾਂ।"
+        store = batch_store()
+
+        class PausingModel(ScriptedModel):
+            def bind_tools(self, tools, **options):
+                parent = self
+
+                class Binding:
+                    async def astream(self, messages, **kwargs):
+                        parent.calls.append((list(messages), options, tools))
+                        if len(parent.calls) == 1:
+                            yield AIMessageChunk(content="", tool_call_chunks=[{
+                                "name": "read_pageindex", "args": '{"acknowledgment":' + json.dumps(acknowledgment),
+                                "id": "lookup", "index": 0,
+                            }])
+                            await release.wait()
+                            yield AIMessageChunk(content="", tool_call_chunks=[{
+                                "name": None, "args": ',"source_ids":' + json.dumps(selection_for(paths_for(store))["source_ids"]) + '}',
+                                "id": None, "index": 0,
+                            }])
+                        else:
+                            yield spoken_reply("The verified hostel fees.")
+
+                return Binding()
+
+        model = PausingModel([])
+        normal = NormalLLMAgent(store, model=model)
+        graph, _decisions, _old_model = make_agent([])
+        graph.normal_agent = normal
+        graph.is_voice = True
+        self.agent = graph
+        with patch.object(normal.index, "read", wraps=normal.index.read) as read:
+            await self.start(initial=False, provider="llm_batch")
+            await self.stt.event("RealtimeTranscriptFinal", "ਹੋਸਟਲ ਦੀ ਫੀਸ ਕਿੰਨੀ ਹੈ?", "pa-IN")
+            await self.browser.wait_for(lambda: bool(self.browser.sent_audio))
+            read.assert_not_called()
+            self.assertEqual(len(model.calls), 1)
+            self.assertFalse(any(event["type"] == "agent_done" for event in self.browser.sent_json))
+            tts = self.client.text_to_speech_streaming.connections[0].socket
+            tts.convert.assert_awaited_once_with(acknowledgment)
+            tts.configure.assert_awaited_once_with(
+                target_language_code="pa-IN", speaker="shubh", output_audio_codec="wav", speech_sample_rate=22050,
+            )
+            release.set()
+            await self.browser.event("tts_done", 1)
+            self.assertEqual(len(model.calls), 2)
+            read.assert_called_once()
+            self.assertIn({"type": "agent_done", "response_id": 1, "full_content": "The verified hostel fees."}, self.browser.sent_json)
+            self.assertEqual([event["content"] for event in self.browser.sent_json if event["type"] == "agent_token"], ["The verified hostel fees."])
+
+    async def test_lookup_progress_is_once_per_turn_and_previous_phrase_is_call_scoped(self):
+        phrases = ["I'll check the hostel fees", "I'll look up the meal charges."]
+
+        class LookupAgent(RecordingAgent):
+            async def astream(self, text, **kwargs):
+                self.calls.append((text, kwargs))
+                yield {"type": "lookup_acknowledgment", "content": phrases[len(self.calls) - 1]}
+                yield {"type": "lookup_acknowledgment", "content": "Duplicate progress."}
+                yield {"type": "token", "content": "Verified answer."}
+                # Exercise completion fallback without an explicit done event.
+
+        self.agent = LookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("take_turn", None, 1)
+        await self.start()
+        await self.utterance("And the meal charges?")
+        await self.browser.event("tts_done", 2)
+        self.assertNotIn("previous_lookup_acknowledgment", self.agent.calls[0][1]["config"]["configurable"])
+        self.assertEqual(self.agent.calls[1][1]["config"]["configurable"]["previous_lookup_acknowledgment"], phrases[0])
+        self.assertEqual([event["content"] for event in self.browser.sent_json if event["type"] == "agent_progress"], phrases)
+        self.assertEqual([event["full_content"] for event in self.browser.sent_json if event["type"] == "agent_done"], ["Verified answer."] * 2)
+        for connection, phrase in zip(self.client.text_to_speech_streaming.connections, phrases):
+            self.assertEqual([call.args[0] for call in connection.socket.convert.await_args_list], [phrase if phrase.endswith(".") else phrase + ".", "Verified answer."])
+
+    async def test_interruption_cancels_lookup_speech_and_discards_late_progress(self):
+        stopped = asyncio.Event()
+
+        class LookupAgent(RecordingAgent):
+            async def astream(self, text, **kwargs):
+                self.calls.append((text, kwargs))
+                if len(self.calls) == 1:
+                    yield {"type": "lookup_acknowledgment", "content": "I'll check the hostel fees."}
+                    try:
+                        await asyncio.Event().wait()
+                    except asyncio.CancelledError:
+                        stopped.set()
+                        yield {"type": "lookup_acknowledgment", "content": "Stale lookup speech."}
+                        yield {"type": "token", "content": "Stale answer."}
+                else:
+                    yield {"type": "token", "content": "New answer."}
+                    yield {"type": "done", "full_content": "New answer."}
+
+        self.agent = LookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("take_turn", None, 1)
+        await self.start(initial=False)
+        await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+        await self.browser.wait_for(lambda: bool(self.browser.sent_audio))
+        await self.utterance("Actually, tell me about admissions.")
+        await self.browser.event("tts_done", 2)
+        self.assertTrue(stopped.is_set())
+        self.assertTrue(self.client.text_to_speech_streaming.connections[0].closed)
+        self.assertIn({"type": "response_cancelled", "response_id": 1}, self.browser.sent_json)
+        self.assertFalse(any("Stale" in event.get("content", "") for event in self.browser.sent_json))
+        self.assertFalse(any(event["type"] == "agent_done" and event["response_id"] == 1 for event in self.browser.sent_json))
+        context = self.classifier.classify.await_args.args[1]
+        self.assertIn("I'll check the hostel fees.", context["assistant_text"])
 
     async def test_all_short_multilingual_acknowledgments_preserve_response_and_language(self):
         await self.start()

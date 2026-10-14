@@ -110,6 +110,10 @@ class NormalLLMAgent:
             content = ReplyRequest.model_validate(arguments).text
             content.encode("utf-8")
             calls = []
+        elif call["name"] == "read_pageindex":
+            # Progress is already delivered separately and is not source data.
+            # Do not retain malformed speech metadata in the next model request.
+            calls = [{**call, "args": {key: value for key, value in arguments.items() if key != "acknowledgment"}}]
         return AIMessage(
             content=content, tool_calls=calls,
             response_metadata=chunk.response_metadata, usage_metadata=chunk.usage_metadata,

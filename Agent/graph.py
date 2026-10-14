@@ -484,6 +484,7 @@ class Agent:
             message, retrieval = self._normal_agent().run(
                 question, conversation, language=config.get("configurable", {}).get("response_language"),
                 voice=self.is_voice, emit=get_stream_writer(),
+                previous_acknowledgment=config.get("configurable", {}).get("previous_lookup_acknowledgment"),
             )
             return {"messages": [message], "retrieval": asdict(retrieval)}
 
@@ -492,6 +493,7 @@ class Agent:
             message, retrieval = await self._normal_agent().arun(
                 question, conversation, language=config.get("configurable", {}).get("response_language"),
                 voice=self.is_voice, emit=get_stream_writer(),
+                previous_acknowledgment=config.get("configurable", {}).get("previous_lookup_acknowledgment"),
             )
             return {"messages": [message], "retrieval": asdict(retrieval)}
 

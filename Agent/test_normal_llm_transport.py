@@ -12,7 +12,8 @@ from Agent.test_tracing import capture_traces, named
 
 
 class LunaTransportFixture:
-    def __init__(self):
+    def __init__(self, voice=False):
+        self.voice = voice
         self.requests = []
         self.store = batch_store()
         self.http = httpx.Client(transport=httpx.MockTransport(self.respond))
@@ -35,6 +36,11 @@ class LunaTransportFixture:
             }]}
             finish = "tool_calls"
             deltas = [delta]
+            if self.voice:
+                delta["tool_calls"][0]["function"]["arguments"] = '{"acknowledgment":"I will check the college details."'
+                deltas.append({"tool_calls": [{"index": 0, "function": {
+                    "arguments": ',"source_ids":' + json.dumps(selection_for(paths_for(self.store))["source_ids"]) + '}',
+                }}]})
         else:
             deltas = [{"tool_calls": [{
                 "id": "reply-one", "index": 0, "type": "function",
@@ -63,7 +69,10 @@ class LunaTransportFixture:
                 case.assertEqual(body["tools"][1]["function"]["name"], "reply")
                 case.assertEqual(body["tool_choice"], "required")
                 properties = body["tools"][0]["function"]["parameters"]["properties"]
-                case.assertEqual(set(properties), {"source_ids"})
+                case.assertEqual(set(properties), {"source_ids", "acknowledgment"} if self.voice else {"source_ids"})
+                if self.voice:
+                    case.assertEqual(list(properties)[0], "acknowledgment")
+                    case.assertEqual(body["tools"][0]["function"]["parameters"]["required"], ["acknowledgment", "source_ids"])
                 case.assertEqual(set(properties["source_ids"]["items"]["enum"]), set(self.agent.index.source_ids))
             else:
                 case.assertEqual([tool["function"]["name"] for tool in body["tools"]], ["reply"])
@@ -74,9 +83,20 @@ class LunaTransportFixture:
         case.assertEqual(tool["tool_call_id"], "batch-one")
         case.assertEqual(len(json.loads(tool["content"])["sources"]), 6)
         case.assertEqual([e["content"] for e in events if e["type"] == "token"], ["Luna grounded ", "answer."])
+        case.assertEqual([e["content"] for e in events if e["type"] == "lookup_acknowledgment"], ["I will check the college details."] if self.voice else [])
 
 
 class LunaTransportTests(unittest.TestCase):
+    def test_sync_voice_progress_uses_native_tool_argument_deltas(self):
+        fixture = LunaTransportFixture(voice=True)
+        try:
+            events = []
+            reply, result = fixture.agent.run("Fees?", [], voice=True, emit=events.append)
+            fixture.assertions(self, reply, result, events)
+            self.assertEqual(events[0]["type"], "lookup_acknowledgment")
+        finally:
+            fixture.http.close()
+
     def test_sync_native_stream_and_parented_traces(self):
         fixture = LunaTransportFixture()
         try:
@@ -97,6 +117,15 @@ class LunaTransportTests(unittest.TestCase):
 
 
 class LunaAsyncTransportTests(unittest.IsolatedAsyncioTestCase):
+    async def test_async_voice_progress_uses_native_tool_argument_deltas(self):
+        fixture = LunaTransportFixture(voice=True)
+        try:
+            events = []
+            reply, result = await fixture.agent.arun("Fees?", [], voice=True, emit=events.append)
+            fixture.assertions(self, reply, result, events)
+        finally:
+            await fixture.agent.aclose()
+
     async def test_async_native_stream_and_usage(self):
         fixture = LunaTransportFixture()
         try:
