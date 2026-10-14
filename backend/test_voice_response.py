@@ -78,6 +78,23 @@ class BufferedTtsSocket(FakeTtsSocket):
 
 
 class VoiceResponseSynthesisTests(unittest.IsolatedAsyncioTestCase):
+    async def test_one_slot_queue_accepts_a_complete_progress_utterance(self):
+        response = VoiceResponse(7, "en-IN", text_queue=asyncio.Queue(maxsize=1))
+        # A reply writer must not wait for a second slot just to enqueue its flush.
+        await asyncio.wait_for(response.put_text("Let me check. ", flush=True), 1)
+        tts = BufferedTtsSocket()
+        events = []
+
+        async def producer():
+            await response.text_queue.put(None)
+
+        await asyncio.wait_for(synthesize_response(
+            response, FakeSarvamClient(tts), lambda event: self._append(events, event),
+            AsyncMock(), lambda _: None, producer,
+        ), 1)
+        tts.convert.assert_awaited_once_with("Let me check.")
+        self.assertEqual(events, [{"type": "tts_done", "response_id": 7}])
+
     async def test_short_progress_flushes_in_both_formats_and_keeps_answer_open(self):
         for audio_format in (BROWSER_AUDIO, PHONE_AUDIO):
             for text in ("Let me check.", "देखता हूँ।", "ਵੇਖਦਾ ਹਾਂ।"):

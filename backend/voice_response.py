@@ -15,7 +15,11 @@ from sarvamai.types.audio_output import AudioOutput
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 2
-_FLUSH_TEXT = object()
+
+
+@dataclass(frozen=True)
+class _FlushText:
+    text: str
 
 
 def _has_alphanumeric_text(text: str) -> bool:
@@ -44,6 +48,7 @@ class VoiceResponse:
     generated_text: str = ""
     audio_sent: bool = False
     playback_complete: bool = False
+    lookup_pending: bool = False
 
     def __post_init__(self):
         self.playable.set()
@@ -51,14 +56,16 @@ class VoiceResponse:
     async def put_text(self, text, *, flush=False):
         # Bound token size as well as queue length, including oversized tool output.
         for offset in range(0, len(text), 400):
-            await self.text_queue.put(text[offset:offset + 400])
-        if flush:
-            # Flush a complete progress utterance without ending this response.
-            await self.text_queue.put(_FLUSH_TEXT)
+            chunk = text[offset:offset + 400]
+            # Keep a short utterance and its flush atomic across speech writers.
+            await self.text_queue.put(_FlushText(chunk) if flush and offset + 400 >= len(text) else chunk)
+        if flush and not text:
+            await self.text_queue.put(_FlushText(""))
 
     async def cancel(self):
         # Invalidate before awaiting: a collector already holding audio cannot send it.
         self.cancelled = True
+        self.lookup_pending = False
         self.playable.set()
         if self.task and not self.task.done():
             self.task.cancel()
@@ -99,7 +106,9 @@ async def synthesize_response(response, client, send_json, send_audio, on_audio,
             buffer = ""
             while not response.cancelled:
                 token = await response.text_queue.get()
-                if token is None or token is _FLUSH_TEXT:
+                if isinstance(token, _FlushText):
+                    buffer += token.text
+                if token is None or isinstance(token, _FlushText):
                     if _has_alphanumeric_text(buffer):
                         await convert(buffer.strip())
                     buffer = ""
