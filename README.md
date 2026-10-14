@@ -195,7 +195,20 @@ Traces are grouped by `thread_id` and flushed at shutdown; they show observable 
 Run the unit suite with:
 
 ```bash
-uv run python -m unittest Agent.test_documents Agent.test_decisions Agent.test_retrieval Agent.test_graph Agent.test_tracing backend.test_voice_language backend.test_voice_activity backend.test_voice_pipeline backend.test_voice_interruption backend.test_voice_response backend.test_agent_endpoints -v
+LANGSMITH_TRACING=false uv run python - <<'PY'
+import unittest
+from pathlib import Path
+
+modules = [
+    folder + "." + path.stem
+    for folder in ("Agent", "backend")
+    for path in sorted(Path(folder).glob("test_*.py"))
+]
+result = unittest.TextTestRunner(verbosity=1).run(
+    unittest.defaultTestLoader.loadTestsFromNames(modules)
+)
+raise SystemExit(not result.wasSuccessful())
+PY
 ```
 
 Run deterministic browser playback lifecycle tests with:

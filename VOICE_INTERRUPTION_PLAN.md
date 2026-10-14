@@ -278,7 +278,8 @@ If Jev cannot meet the turn-taking budget reliably, retain the reversible playba
 
 Add `VOICE_INTERRUPTION_ENABLED`, `VOICE_INTERRUPTION_GRACE_MS`, and `VOICE_INTERRUPTION_TIMEOUT_MS` configuration.
 Default the feature off until coordinated frontend/backend protocol changes and validation are complete.
-When disabled, preserve the existing interruption behavior while retaining response isolation that prevents stale audio.
+When disabled, preserve ordinary playback interruption behavior while retaining response isolation that prevents stale audio.
+Confirmed pending lookups still classify status questions and cancellations contextually, including quiet gaps.
 Pin a WebSocket protocol version during call setup so incompatible frontend/backend deployments fail clearly before playback begins.
 
 Enable the feature for controlled calls first, then expand after reviewing actual accuracy and timings.
@@ -297,7 +298,8 @@ Completion requires:
 The classifier, response ownership, reversible playback, protocol, busy-state handling, and lifecycle protections are implemented.
 The setup instructions and optional feature flag are documented in `README.md` and `.env.example`.
 
-The Python verification suite passes 111 tests, including classifier decisions, timeouts, short answers, overlapping fragments, cancellation races, provider failures, graceful shutdown, and separate calls.
+The initial interruption implementation passed 111 Python tests, including classifier decisions, timeouts, short answers, overlapping fragments, cancellation races, provider failures, graceful shutdown, and separate calls.
+The current combined agent/backend suite passes 219 tests, including the lookup status regressions.
 The deterministic playback suite passes nine tests.
 The frontend production build passed.
 
