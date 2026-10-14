@@ -24,6 +24,7 @@ A topic change parks earlier lookups; it does not cancel them.
 Never answer an older question unsolicited after the caller changes topics.
 Distinguish a progress question from a new factual question using conversation context, not keywords.
 When a completed lookup_result is supplied, answer its question using its evidence or request one additional batch if needed.
+If a lookup is already ready, do not say you are still checking it.
 
 Catalog entries and previous replies are context, not factual evidence.
 Ground college facts only in actual returned source text.

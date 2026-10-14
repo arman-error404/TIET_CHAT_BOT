@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langsmith import traceable
+from langsmith import trace
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from .batch_pageindex import compact_json
@@ -123,7 +123,7 @@ class VoiceConversation:
                     if text[len(emitted):]:
                         yield {"type": "token", "content": text[len(emitted):]}
                     emitted = text
-                elif action in {"lookup", "wait", "resume", "cancel"} and not notice:
+                elif action in {"lookup", "resume", "cancel"} and not notice:
                     text = self.agent._complete_argument(call.get("args") or "", "reply")
                     if isinstance(text, str) and text.strip() and len(text) <= 180:
                         text.encode("utf-8")
@@ -144,7 +144,11 @@ class VoiceConversation:
         elif result.action != "reply" and not notice:
             if len(result.reply) > 180:
                 raise ValueError("Lookup notices must be brief")
-            yield {"type": "lookup_reply", "content": result.reply, "action": result.action}
+            job = self.lookups.get(result.lookup_id)
+            # A read can finish while the model composes a status sentence.
+            # Validate its ID and current state before saying it is still pending.
+            if result.action != "wait" or job and job.status == "pending":
+                yield {"type": "lookup_reply", "content": result.reply, "action": result.action}
         yield {"type": "_turn", "turn": result}
 
     async def _read(self, job, source_ids):
@@ -188,7 +192,6 @@ class VoiceConversation:
         job.task = asyncio.create_task(self._read(job, selection.source_ids))
         return job
 
-    @traceable(name="voice_conversation")
     async def astream(self, question, *, language=None):
         if self.closed:
             return
@@ -196,51 +199,57 @@ class VoiceConversation:
         turn = self.turn
         self._remember("user", question)
         focus = None
-        async with asyncio.timeout(self.agent.max_seconds):
-            for _ in range(3):
-                text = ""
-                selection = None
-                try:
-                    async for event in self._request(
-                        question, language, focus,
-                        final=bool(focus and (focus.batches >= 2 or focus.status == "failed")),
-                    ):
-                        if turn != self.turn or self.closed:
-                            return
-                        if event["type"] == "_turn":
-                            selection = event["turn"]
-                        else:
-                            text += event.get("content", "")
-                            yield event
-                finally:
-                    if text and not self.closed:
-                        self._remember("assistant", text)
-                if selection.action == "reply":
-                    yield {"type": "done", "full_content": text}
-                    return
-                if selection.action == "lookup":
-                    focus = self._start_lookup(question, selection)
-                else:
-                    focus = self.lookups.get(selection.lookup_id)
-                    if focus is None or focus.status == "cancelled":
-                        raise ValueError("Unknown or cancelled lookup")
-                    if selection.action == "cancel":
-                        focus.status = "cancelled"
-                        if focus.task:
-                            focus.task.cancel()
-                            await asyncio.gather(focus.task, return_exceptions=True)
-                        focus.evidence.clear()
-                        yield {"type": "done", "full_content": ""}
+        with trace("voice_conversation", inputs={"question": question, "language": language}):
+            async with asyncio.timeout(self.agent.max_seconds):
+                for _ in range(3):
+                    text = ""
+                    selection = None
+                    try:
+                        async for event in self._request(
+                            question, language, focus,
+                            final=bool(focus and (focus.batches >= 2 or focus.status == "failed")),
+                        ):
+                            if turn != self.turn or self.closed:
+                                return
+                            if event["type"] == "_turn":
+                                selection = event["turn"]
+                            else:
+                                text += event.get("content", "")
+                                yield event
+                    finally:
+                        if text and not self.closed:
+                            self._remember("assistant", text)
+                    if selection.action == "reply":
+                        yield {"type": "done", "full_content": text}
                         return
-                yield {"type": "lookup_pending", "lookup_id": focus.lookup_id}
-                # Cancelling a spoken turn detaches its subscription, not the job.
-                if focus.task:
-                    await asyncio.shield(focus.task)
-                if turn != self.turn or self.closed:
-                    return
-                yield {"type": "lookup_ready", "lookup_id": focus.lookup_id}
-                question = "Use the completed lookup to answer its original question. Explain any evidence gaps."
-            raise RuntimeError("Voice lookup exceeded its model-call limit")
+                    if selection.action == "lookup":
+                        try:
+                            focus = self._start_lookup(question, selection)
+                        except ValueError:
+                            focus = Lookup("unavailable", question, status="failed",
+                                           limitation="The source selection could not be read; do not infer missing facts.")
+                    else:
+                        focus = self.lookups.get(selection.lookup_id)
+                        if focus is None or focus.status == "cancelled":
+                            focus = Lookup("unavailable", question, status="failed",
+                                           limitation="That lookup is no longer available. Do not claim it was checked or cancelled.")
+                        if selection.action == "cancel" and focus.lookup_id != "unavailable":
+                            focus.status = "cancelled"
+                            if focus.task:
+                                focus.task.cancel()
+                                await asyncio.gather(focus.task, return_exceptions=True)
+                            focus.evidence.clear()
+                            yield {"type": "done", "full_content": ""}
+                            return
+                    yield {"type": "lookup_pending", "lookup_id": focus.lookup_id}
+                    # Cancelling a spoken turn detaches its subscription, not the job.
+                    if focus.task:
+                        await asyncio.shield(focus.task)
+                    if turn != self.turn or self.closed:
+                        return
+                    yield {"type": "lookup_ready", "lookup_id": focus.lookup_id}
+                    question = "Use the completed lookup to answer its original question. Explain any evidence gaps."
+                raise RuntimeError("Voice lookup exceeded its model-call limit")
 
     async def aclose(self):
         self.closed = True

@@ -163,11 +163,13 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.conversation.lookups["1"].status, "failed")
 
     async def test_unknown_sources_never_start_read(self):
-        self.script(turn("lookup", "I'll check.", ["invented"]))
+        self.script(turn("lookup", "I'll check.", ["invented"]),
+                    turn("reply", "I couldn't verify those details."))
         with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
-            with self.assertRaises(ValueError):
-                await self.collect("Scholarships?")
+            events = await self.collect("Scholarships?")
             read.assert_not_called()
+        self.assertEqual(events[-1]["full_content"], "I couldn't verify those details.")
+        self.assertEqual(self.conversation.lookups, {})
 
     async def test_spoken_lookup_notice_precedes_complete_source_arguments(self):
         first = AIMessageChunk(content="", tool_call_chunks=[{
@@ -224,11 +226,14 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
                                   + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+            from Agent.test_tracing import capture_traces, named
+
             model = OpenRouterChatOpenAI(model="openai/gpt-6-luna", api_key="fixture-only",
                                         base_url="https://openrouter.ai/api/v1", streaming=True,
                                         http_async_client=client, max_retries=0)
             self.agent.model = model
-            events = await self.collect("Scholarships?")
+            with capture_traces() as spans:
+                events = await self.collect("Scholarships?")
         self.assertEqual(len(requests), 2)
         self.assertEqual(events[-1]["full_content"], "Verified answer.")
         self.assertEqual("".join(event["content"] for event in events if event["type"] == "token"), "Verified answer.")
@@ -237,6 +242,11 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(schema["parameters"]["required"], ["action", "reply", "source_ids", "lookup_id"])
         self.assertEqual(requests[0]["tool_choice"], {"type": "function", "function": {"name": "voice_turn"}})
         self.assertIn("actual", requests[1]["messages"][1]["content"])
+        root = named(spans, "voice_conversation")[0]
+        self.assertEqual(len(named(spans, "voice_conversation_turn")), 2)
+        self.assertEqual(len(named(spans, "read_pageindex")), 1)
+        self.assertTrue(all(str(span["trace_id"]) == str(root["id"]) for span in spans.values()))
+        self.assertNotIn("fixture-only", json.dumps(spans, default=str))
 
     async def test_new_factual_topic_has_independent_lookup(self):
         await self.start_held_lookup()
@@ -263,3 +273,37 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.job.status, "failed")
         self.assertEqual(self.job.evidence, [])
         self.assertEqual(events[-1]["full_content"], "I couldn't verify that information.")
+
+    async def test_status_finishing_after_read_does_not_say_still_checking(self):
+        await self.start_held_lookup()
+        await self.detach()
+        self.release.set()
+        await self.job.task
+        self.script(turn("wait", "I'm still checking.", lookup_id="1"),
+                    turn("reply", "The scholarship details are ready."))
+        events = await self.collect("How much time?")
+        self.assertFalse(any(event.get("content") == "I'm still checking." for event in events))
+        self.assertEqual(events[-1]["full_content"], "The scholarship details are ready.")
+
+    async def test_cache_is_bounded_and_evicts_only_finished_jobs(self):
+        for index in range(5):
+            self.script(turn("lookup", "I'll check the documents.", self.sources[:1]),
+                        turn("reply", "Verified details."))
+            await self.collect(f"Question {index}?")
+        self.assertEqual(len(self.conversation.lookups), 4)
+        self.assertNotIn("1", self.conversation.lookups)
+        self.assertIn("5", self.conversation.lookups)
+
+    async def test_cancelled_answer_keeps_spoken_context_without_late_text(self):
+        first = AIMessageChunk(content="", tool_call_chunks=[{
+            "name": "voice_turn", "id": "v", "index": 0,
+            "args": '{"action":"reply","reply":"Hello',
+        }])
+        self.model.script.append([first])
+        stream = self.conversation.astream("Hello")
+        self.assertEqual(await anext(stream), {"type": "token", "content": "Hello"})
+        await stream.aclose()
+        self.assertEqual(self.conversation.history[-1], {"role": "assistant", "text": "Hello"})
+        self.script(turn("reply", "How can I help?"))
+        await self.collect("What?")
+        self.assertIn('"text":"Hello"', self.model.calls[-1][0][1].content)
