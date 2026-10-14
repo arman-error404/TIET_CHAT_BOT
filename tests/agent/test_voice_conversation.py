@@ -217,7 +217,8 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
                         else turn("reply", "Verified answer."))
             args = response.tool_call_chunks[0]["args"]
             cut = args.index("reply") + 12
-            chunks = [{"choices": [{"index": 0, "delta": {"tool_calls": [{
+            chunks = [{"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""},
+                                     "finish_reason": None}]}, {"choices": [{"index": 0, "delta": {"tool_calls": [{
                 "index": 0, "id": "voice", "type": "function",
                 "function": {"name": "voice_turn", "arguments": args[:cut]},
             }]}, "finish_reason": None}]}, {"choices": [{"index": 0, "delta": {"tool_calls": [{

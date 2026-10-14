@@ -110,13 +110,15 @@ class VoiceConversation:
                             "tools": [tool]}).encode("utf-8")) > 160000:
             raise ValueError("Voice conversation exceeds its context allowance")
         model = self.agent.model.bind_tools([tool], tool_choice="voice_turn", parallel_tool_calls=False, strict=True)
-        chunks, emitted, notice = None, "", False
+        chunks, emitted, notice, call = None, "", False, None
         async with asyncio.timeout(self.agent.timeout):
             async with aclosing(model.astream(messages, config={
                 "run_name": "voice_conversation_turn", "metadata": {"thread_id": self.thread_id},
             })) as provider_stream:
                 async for chunk in provider_stream:
                     chunks = chunk if chunks is None else chunks + chunk
+                    if not chunks.tool_call_chunks:
+                        continue
                     if len(chunks.tool_call_chunks) != 1:
                         raise RuntimeError("Expected one voice_turn call")
                     call = chunks.tool_call_chunks[0]
@@ -139,7 +141,7 @@ class VoiceConversation:
                             text.encode("utf-8")
                             yield {"type": "lookup_reply", "content": text, "action": action}
                             notice = True
-        if chunks is None or chunks.invalid_tool_calls or call.get("name") != "voice_turn":
+        if chunks is None or chunks.invalid_tool_calls or call is None or call.get("name") != "voice_turn":
             raise RuntimeError("Invalid voice turn")
         result = VoiceTurn.model_validate(json.loads(call["args"]))
         if final and result.action != "reply":
