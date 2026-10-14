@@ -324,9 +324,14 @@ const startAudioCapture = useCallback((stream, ws) => {
             break;
           case "agent_progress":
             if (!playback.accepts(msg.response_id)) break;
-            setCallMessages((messages) => [...messages, {
-              id: crypto.randomUUID(), role: "assistant", text: msg.content,
-            }]);
+            clearEmptyAssistant();
+            assistantMsgId = crypto.randomUUID();
+            {
+              const ownedMessageId = assistantMsgId;
+              setCallMessages((messages) => [...messages, {
+                id: crypto.randomUUID(), role: "assistant", text: msg.content,
+              }, { id: ownedMessageId, role: "assistant", text: "" }]);
+            }
             break;
           case "agent_token":
             if (!playback.accepts(msg.response_id) || !assistantMsgId) break;
@@ -337,7 +342,11 @@ const startAudioCapture = useCallback((stream, ws) => {
             }
             break;
           case "agent_done":
-            if (!playback.accepts(msg.response_id) || !assistantMsgId || !msg.full_content) break;
+            if (!playback.accepts(msg.response_id) || !assistantMsgId) break;
+            if (!msg.full_content) {
+              clearEmptyAssistant();
+              break;
+            }
             {
               const ownedMessageId = assistantMsgId;
               setCallMessages((messages) => messages.map((message) => message.id === ownedMessageId && !message.text

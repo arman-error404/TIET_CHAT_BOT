@@ -516,6 +516,8 @@ async def run_voice_session(
         requested_thread = setup.get("thread_id")
         if isinstance(requested_thread, str) and requested_thread.strip():
             thread_id = requested_thread
+        if conversation:
+            conversation.thread_id = thread_id
         await asyncio.wait_for(asyncio.get_running_loop().getaddrinfo(
             "api.sarvam.ai", 443, type=socket.SOCK_STREAM,
         ), timeout=5)

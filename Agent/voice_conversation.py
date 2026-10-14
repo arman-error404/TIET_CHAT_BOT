@@ -67,6 +67,7 @@ class VoiceConversation:
         self.counter = 0
         self.turn = 0
         self.closed = False
+        self.thread_id = None
 
     def _remember(self, role, text):
         self.history.append({"role": role, "text": text[-800:]})
@@ -111,7 +112,9 @@ class VoiceConversation:
         model = self.agent.model.bind_tools([tool], tool_choice="voice_turn", parallel_tool_calls=False, strict=True)
         chunks, emitted, notice = None, "", False
         async with asyncio.timeout(self.agent.timeout):
-            async with aclosing(model.astream(messages, config={"run_name": "voice_conversation_turn"})) as provider_stream:
+            async with aclosing(model.astream(messages, config={
+                "run_name": "voice_conversation_turn", "metadata": {"thread_id": self.thread_id},
+            })) as provider_stream:
                 async for chunk in provider_stream:
                     chunks = chunk if chunks is None else chunks + chunk
                     if len(chunks.tool_call_chunks) != 1:
@@ -196,7 +199,8 @@ class VoiceConversation:
     async def _finish_lookup(self, job, source_ids):
         """Keep both retrieval and answer generation independent of TTS ownership."""
         try:
-            with trace("voice_lookup", inputs={"lookup_id": job.lookup_id, "question": job.question}):
+            with trace("voice_lookup", inputs={"lookup_id": job.lookup_id, "question": job.question},
+                       metadata={"thread_id": self.thread_id}):
                 async with asyncio.timeout(self.agent.max_seconds):
                     if source_ids:
                         await self._read(job, source_ids)
@@ -292,7 +296,8 @@ class VoiceConversation:
         self.turn += 1
         turn = self.turn
         self._remember("user", question)
-        with trace("voice_conversation", inputs={"question": question, "language": language}):
+        with trace("voice_conversation", inputs={"question": question, "language": language},
+                   metadata={"thread_id": self.thread_id}, tags=["voice", "llm_batch"]):
             async with asyncio.timeout(self.agent.max_seconds):
                 text, selection = "", None
                 try:
