@@ -4,6 +4,7 @@ import { useRef, useState, useCallback, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import VoiceOrb from "./VoiceOrb";
 import { createVoicePlayback, VOICE_PROTOCOL_VERSION } from "../lib/voicePlayback.mjs";
+import { handleVoiceSpeechStart, sendVoiceInput } from "../lib/voiceInput.mjs";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -82,7 +83,7 @@ export default function CallOverlay({ isOpen, onClose, retrievalProvider = "deci
 
 
 // ── Start raw PCM audio capture → WebSocket ──
-const startAudioCapture = useCallback((stream, ws) => {
+const startAudioCapture = useCallback((stream, ws, onError) => {
   // Use default AudioContext sample rate (browser picks its native rate).
   // We'll resample to 16 kHz ourselves rather than trusting the hint.
   const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -133,7 +134,7 @@ const startAudioCapture = useCallback((stream, ws) => {
     accumBuffer = accumBuffer.slice(consumed);
 
     const pcm16Bytes = float32ToPcm16(output);
-    ws.send(pcm16Bytes);
+    try { sendVoiceInput(ws, pcm16Bytes); } catch (error) { onError(error); }
   };
 
   gainNode.connect(processor);
@@ -240,7 +241,7 @@ const startAudioCapture = useCallback((stream, ws) => {
       ws.onopen = () => {
         if (!isCurrentSession()) return;
         ws.send(JSON.stringify({ type: "start_call", protocol_version: VOICE_PROTOCOL_VERSION, thread_id: threadIdRef.current }));
-        try { startAudioCapture(stream, ws); } catch (error) { failCall(error.message); }
+        try { startAudioCapture(stream, ws, (error) => failCall(error.message)); } catch (error) { failCall(error.message); }
       };
       ws.onmessage = (event) => {
         if (!isCurrentSession()) return;
@@ -363,13 +364,7 @@ const startAudioCapture = useCallback((stream, ws) => {
           case "vad_speech_start":
             userSpeaking = true;
             if (Number.isInteger(msg.utterance_id)) utteranceId = Math.max(utteranceId, msg.utterance_id);
-            if (!interruptionEnabled && !msg.lookup_pending) {
-              playback.cancel(playback.responseId);
-              clearEmptyAssistant();
-              setCallState("listening");
-            } else if (!playback.playing) {
-              setCallState("listening");
-            }
+            handleVoiceSpeechStart(playback, interruptionEnabled, setCallState);
             break;
           case "vad_speech_end":
           case "speech_end":
