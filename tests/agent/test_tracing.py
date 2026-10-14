@@ -16,7 +16,7 @@ from Agent.graph import Agent
 from Agent.jev import JevClient, _trace_outputs
 from Agent.models import OpenRouterChatOpenAI
 from Agent.retrieval import Retriever
-from Agent.test_retrieval import answer, documents, read_first
+from tests.agent.test_retrieval import answer, documents, read_first
 from Agent.tools import get_node_text
 
 

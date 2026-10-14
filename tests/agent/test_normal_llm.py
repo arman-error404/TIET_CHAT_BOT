@@ -6,8 +6,8 @@ from unittest.mock import Mock, patch
 from langchain_core.messages import AIMessageChunk, ToolMessage
 
 from Agent.normal_llm import NormalLLMAgent
-from Agent.test_batch_pageindex import batch_store, paths_for, selection_for
-from Agent.test_graph import make_agent
+from tests.agent.test_batch_pageindex import batch_store, paths_for, selection_for
+from tests.agent.test_graph import make_agent
 
 
 def query(paths, content="", acknowledgment=None):
@@ -263,7 +263,7 @@ class NormalLLMTests(unittest.TestCase):
 
 class NormalLLMAsyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_async_speech_starts_before_reply_generation_finishes(self):
-        from backend.test_voice_response import FakeSarvamClient, FakeTtsSocket
+        from tests.backend.test_voice_response import FakeSarvamClient, FakeTtsSocket
         from backend.voice_response import VoiceResponse, synthesize_response
 
         started = asyncio.Event()

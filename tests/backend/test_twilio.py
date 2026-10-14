@@ -19,7 +19,7 @@ from sarvamai.types.event_response import EventResponse
 from sarvamai.types.event_response_data import EventResponseData
 from twilio.request_validator import RequestValidator
 
-from backend.test_voice_pipeline import FakeSarvamClient, FakeTtsSocket, QueueStt
+from tests.backend.test_voice_pipeline import FakeSarvamClient, FakeTtsSocket, QueueStt
 from backend.twilio_routes import TelephonyRuntime, configure_telephony, router
 from backend.twilio_security import CallRegistry, TwilioSettings, valid_signature
 from backend.twilio_transport import (

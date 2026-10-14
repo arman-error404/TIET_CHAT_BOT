@@ -12,7 +12,7 @@ from Agent.decisions import DecisionsClient
 from Agent.graph import Agent, AgentState
 from Agent.jev import JevClient
 from Agent.retrieval import Retriever
-from Agent.test_retrieval import ScriptedClient, answer, documents, read_first
+from tests.agent.test_retrieval import ScriptedClient, answer, documents, read_first
 
 
 class RecordingModel(BaseChatModel):

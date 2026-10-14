@@ -8,9 +8,9 @@ import httpx
 from Agent.decisions import DecisionError, DecisionsClient
 from Agent.graph import Agent
 from Agent.retrieval import ACTION_QUESTION, Retriever
-from Agent.test_graph import RecordingModel
-from Agent.test_retrieval import answer, documents, read_first
-from Agent.test_tracing import capture_traces
+from tests.agent.test_graph import RecordingModel
+from tests.agent.test_retrieval import answer, documents, read_first
+from tests.agent.test_tracing import capture_traces
 
 QUESTIONS = {
     "action": ACTION_QUESTION,

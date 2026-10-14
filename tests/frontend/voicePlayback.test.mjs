@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createVoicePlayback, parseVoiceAudioPacket } from "./voicePlayback.mjs";
+import { createVoicePlayback, parseVoiceAudioPacket } from "../../frontend/src/lib/voicePlayback.mjs";
 
 function packet(id, version = 2) {
   const bytes = new ArrayBuffer(9);

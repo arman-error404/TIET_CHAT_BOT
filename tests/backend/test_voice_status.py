@@ -11,8 +11,8 @@ from unittest.mock import AsyncMock, patch
 from sarvamai.types.audio_output import AudioOutput
 from sarvamai.types.audio_output_data import AudioOutputData
 
-from backend.test_twilio import CALL, STREAM, SETTINGS, Socket, call_params, stream_start
-from backend.test_voice_pipeline import AutoTts, OwnedStreamingService, PendingLookupAgent, QueueStt
+from tests.backend.test_twilio import CALL, STREAM, SETTINGS, Socket, call_params, stream_start
+from tests.backend.test_voice_pipeline import AutoTts, OwnedStreamingService, PendingLookupAgent, QueueStt
 from backend.twilio_security import CallRegistry
 from backend.twilio_transport import TwilioVoiceTransport
 from backend.voice_interruption import InterruptionDecision

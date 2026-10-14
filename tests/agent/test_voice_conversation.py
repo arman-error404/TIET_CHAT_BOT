@@ -10,8 +10,8 @@ from langchain_core.messages import AIMessageChunk
 import httpx
 
 from Agent.normal_llm import NormalLLMAgent
-from Agent.test_batch_pageindex import batch_store
-from Agent.test_normal_llm import ScriptedModel
+from tests.agent.test_batch_pageindex import batch_store
+from tests.agent.test_normal_llm import ScriptedModel
 from Agent.voice_conversation import VoiceConversation
 
 
@@ -209,6 +209,7 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         from Agent.models import OpenRouterChatOpenAI
 
         requests = []
+        self.conversation.thread_id = "fixture-call"
 
         def respond(request):
             requests.append(json.loads(request.content))
@@ -227,7 +228,7 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
                                   + "data: [DONE]\n\n", headers={"content-type": "text/event-stream"})
 
         async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
-            from Agent.test_tracing import capture_traces, named
+            from tests.agent.test_tracing import capture_traces, named
 
             model = OpenRouterChatOpenAI(model="openai/gpt-6-luna", api_key="fixture-only",
                                         base_url="https://openrouter.ai/api/v1", streaming=True,
@@ -244,6 +245,7 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(requests[0]["tool_choice"], {"type": "function", "function": {"name": "voice_turn"}})
         self.assertIn("actual", requests[1]["messages"][1]["content"])
         root = named(spans, "voice_conversation")[0]
+        self.assertEqual(root["extra"]["metadata"]["thread_id"], "fixture-call")
         self.assertEqual(len(named(spans, "voice_conversation_turn")), 2)
         self.assertEqual(len(named(spans, "read_pageindex")), 1)
         self.assertTrue(all(str(span["trace_id"]) == str(root["id"]) for span in spans.values()))

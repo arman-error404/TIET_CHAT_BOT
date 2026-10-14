@@ -124,8 +124,7 @@ class VoicePipelineConnectionTests(unittest.IsolatedAsyncioTestCase):
 
         browser = Browser()
         client = FakeSarvamClient(FakeSttSocket(events), FakeTtsSocket())
-        with patch.object(voice_pipeline_module, "sarvam_client", client), patch.object(
-            voice_pipeline_module.socket, "getaddrinfo", return_value=[],
+        with patch.object(voice_pipeline_module, "sarvam_client", client), patch("backend.voice_session.socket.getaddrinfo", return_value=[],
         ):
             await asyncio.wait_for(voice_pipeline_module.voice_pipeline(browser, Agent()), 1)
         self.assertEqual([msg["text"] for msg in browser.sent_json if msg["type"] == "transcript"], [event.text for event in events])
@@ -175,8 +174,7 @@ class VoicePipelineConnectionTests(unittest.IsolatedAsyncioTestCase):
             await original_wait(activity, seconds=0.01)
 
         browser = Browser()
-        with patch.object(voice_pipeline_module, "sarvam_client", FakeSarvamClient(FakeSttSocket(), tts)), patch.object(
-            voice_pipeline_module.socket, "getaddrinfo", return_value=[],
+        with patch.object(voice_pipeline_module, "sarvam_client", FakeSarvamClient(FakeSttSocket(), tts)), patch("backend.voice_session.socket.getaddrinfo", return_value=[],
         ), patch.object(VoiceActivity, "wait_for_idle", short_wait):
             await asyncio.wait_for(voice_pipeline_module.voice_pipeline(browser, object()), 2)
         self.assertIn({"type": "tts_done", "response_id": 1}, browser.sent_json)
@@ -237,8 +235,7 @@ class VoicePipelineConnectionTests(unittest.IsolatedAsyncioTestCase):
         self_test = self
         browser = Browser()
         tts.flush.side_effect = flush
-        with patch.object(voice_pipeline_module, "sarvam_client", FakeSarvamClient(FakeSttSocket([language_event]), tts)), patch.object(
-            voice_pipeline_module.socket, "getaddrinfo", return_value=[],
+        with patch.object(voice_pipeline_module, "sarvam_client", FakeSarvamClient(FakeSttSocket([language_event]), tts)), patch("backend.voice_session.socket.getaddrinfo", return_value=[],
         ), patch.object(VoiceActivity, "wait_for_idle", short_wait):
             await asyncio.wait_for(voice_pipeline_module.voice_pipeline(browser, Agent()), 2)
         self.assertEqual(cancelled, [])
@@ -305,8 +302,7 @@ class VoicePipelineConnectionTests(unittest.IsolatedAsyncioTestCase):
         tts.configure.side_effect = configure
         tts.convert.side_effect = convert
         tts.flush.side_effect = flush
-        with patch.object(voice_pipeline_module, "sarvam_client", FakeSarvamClient(Stt(), tts)), patch.object(
-            voice_pipeline_module.socket, "getaddrinfo", return_value=[],
+        with patch.object(voice_pipeline_module, "sarvam_client", FakeSarvamClient(Stt(), tts)), patch("backend.voice_session.socket.getaddrinfo", return_value=[],
         ):
             await asyncio.wait_for(voice_pipeline_module.voice_pipeline(browser, agent), 2)
         expected = ["en-IN", "en-IN", "en-IN", "en-IN", "hi-IN", "pa-IN"]
@@ -323,9 +319,7 @@ class VoicePipelineConnectionTests(unittest.IsolatedAsyncioTestCase):
         await browser.incoming.put({"text": json.dumps({"type": "start_call", "protocol_version": 2})})
         await browser.incoming.put({"text": json.dumps({"type": "end_call"})})
 
-        with patch.dict(os.environ, {"VOICE_INTERRUPTION_ENABLED": "false", "VOICE_INTERRUPTION_GRACE_MS": "350"}), patch.object(voice_pipeline_module, "sarvam_client", client), patch.object(
-            voice_pipeline_module.socket,
-            "getaddrinfo",
+        with patch.dict(os.environ, {"VOICE_INTERRUPTION_ENABLED": "false", "VOICE_INTERRUPTION_GRACE_MS": "350"}), patch.object(voice_pipeline_module, "sarvam_client", client), patch("backend.voice_session.socket.getaddrinfo",
             return_value=[],
         ):
             await asyncio.wait_for(
@@ -385,9 +379,7 @@ class VoicePipelineConnectionTests(unittest.IsolatedAsyncioTestCase):
         browser = CoordinatedBrowser()
         agent = FakeAgent()
 
-        with patch.object(voice_pipeline_module, "sarvam_client", client), patch.object(
-            voice_pipeline_module.socket,
-            "getaddrinfo",
+        with patch.object(voice_pipeline_module, "sarvam_client", client), patch("backend.voice_session.socket.getaddrinfo",
             return_value=[],
         ):
             await asyncio.wait_for(
@@ -447,9 +439,7 @@ class VoicePipelineConnectionTests(unittest.IsolatedAsyncioTestCase):
                 audio_sent.set()
 
         browser = AudioBrowser()
-        with patch.object(voice_pipeline_module, "sarvam_client", client), patch.object(
-            voice_pipeline_module.socket,
-            "getaddrinfo",
+        with patch.object(voice_pipeline_module, "sarvam_client", client), patch("backend.voice_session.socket.getaddrinfo",
             return_value=[],
         ):
             await asyncio.wait_for(
@@ -600,7 +590,7 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
         self.client.text_to_speech_streaming = OwnedStreamingService(AutoTts)
         self.patches = [
             patch.object(voice_pipeline_module, "sarvam_client", self.client),
-            patch.object(voice_pipeline_module.socket, "getaddrinfo", return_value=[]),
+            patch("backend.voice_session.socket.getaddrinfo", return_value=[]),
             patch.object(voice_pipeline_module, "VoiceInterruptionClassifier", return_value=self.classifier),
             patch.dict(os.environ, {
                 "VOICE_INTERRUPTION_ENABLED": "true", "VOICE_INTERRUPTION_GRACE_MS": "10",
@@ -773,10 +763,10 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
         from langchain_core.messages import AIMessageChunk
 
         from Agent.normal_llm import NormalLLMAgent
-        from Agent.test_batch_pageindex import batch_store, paths_for, selection_for
-        from Agent.test_graph import make_agent
-        from Agent.test_normal_llm import ScriptedModel
-        from Agent.test_voice_conversation import turn
+        from tests.agent.test_batch_pageindex import batch_store, paths_for, selection_for
+        from tests.agent.test_graph import make_agent
+        from tests.agent.test_normal_llm import ScriptedModel
+        from tests.agent.test_voice_conversation import turn
 
         release = asyncio.Event()
         acknowledgment = "ਮੈਂ ਹੋਸਟਲ ਦੀ ਫੀਸ ਦੇ ਵੇਰਵੇ ਵੇਖ ਲੈਂਦਾ ਹਾਂ।"

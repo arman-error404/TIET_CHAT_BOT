@@ -7,7 +7,7 @@ from unittest.mock import Mock
 from twilio.base.exceptions import TwilioRestException
 
 from backend.call_scout import create_call, reconcile
-from backend.test_twilio import CALL, SETTINGS
+from tests.backend.test_twilio import CALL, SETTINGS
 
 
 class OutboundCallTests(unittest.TestCase):

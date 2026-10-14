@@ -7,8 +7,8 @@ import httpx
 
 from Agent.models import OpenRouterChatOpenAI
 from Agent.normal_llm import NormalLLMAgent
-from Agent.test_batch_pageindex import batch_store, paths_for, selection_for
-from Agent.test_tracing import capture_traces, named
+from tests.agent.test_batch_pageindex import batch_store, paths_for, selection_for
+from tests.agent.test_tracing import capture_traces, named
 
 
 class LunaTransportFixture:

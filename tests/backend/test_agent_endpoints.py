@@ -8,8 +8,8 @@ from fastapi.testclient import TestClient
 
 from Agent.prompts.prompts import voice_assistant_system_prompt
 from Agent.retrieval import Retriever
-from Agent.test_graph import make_agent
-from Agent.test_retrieval import ScriptedClient, answer, documents, read_first
+from tests.agent.test_graph import make_agent
+from tests.agent.test_retrieval import ScriptedClient, answer, documents, read_first
 from backend import main
 
 

@@ -8,14 +8,14 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 from Agent.normal_llm import NormalLLMAgent
-from Agent.test_batch_pageindex import batch_store
-from Agent.test_graph import make_agent
-from Agent.test_normal_llm import ScriptedModel
-from Agent.test_voice_conversation import turn
+from tests.agent.test_batch_pageindex import batch_store
+from tests.agent.test_graph import make_agent
+from tests.agent.test_normal_llm import ScriptedModel
+from tests.agent.test_voice_conversation import turn
 from Agent.voice_conversation import VoiceConversation
-from backend.test_twilio import SETTINGS, call_params, stream_start
-from backend.test_voice_pipeline import AutoTts, OwnedStreamingService, QueueStt, RecordingBrowser
-from backend.test_voice_status import MarkReturningSocket, PhoneTts, RecordingTwilio
+from tests.backend.test_twilio import SETTINGS, call_params, stream_start
+from tests.backend.test_voice_pipeline import AutoTts, OwnedStreamingService, QueueStt, RecordingBrowser
+from tests.backend.test_voice_status import MarkReturningSocket, PhoneTts, RecordingTwilio
 from backend.twilio_security import CallRegistry
 from backend.voice_session import run_voice_session
 from backend.voice_transport import BrowserVoiceTransport, VoiceInput
