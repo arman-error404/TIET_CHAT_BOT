@@ -276,6 +276,7 @@ const startAudioCapture = useCallback((stream, ws) => {
             if (!playback.cancel(msg.response_id)) break;
             clearEmptyAssistant();
             decisionPending = false;
+            if (msg.text) appendUser(msg.text);
             break;
           case "transcript":
             if (!playback.accepts(msg.response_id)) break;
@@ -295,6 +296,16 @@ const startAudioCapture = useCallback((stream, ws) => {
             decisionPending = false;
             appendUser(msg.text);
             setCallState(playback.playing ? "speaking" : "listening");
+            break;
+          case "status_reply":
+            if (!acceptsUtterance(msg)) break;
+            userSpeaking = false;
+            decisionPending = false;
+            appendUser(msg.text);
+            if (msg.reply) setCallMessages((messages) => [...messages, {
+              id: crypto.randomUUID(), role: "assistant", text: msg.reply,
+            }]);
+            setCallState(playback.playing ? "speaking" : "thinking");
             break;
           case "interruption_pending":
             if (!acceptsUtterance(msg)) break;
@@ -337,7 +348,7 @@ const startAudioCapture = useCallback((stream, ws) => {
           case "vad_speech_start":
             userSpeaking = true;
             if (Number.isInteger(msg.utterance_id)) utteranceId = Math.max(utteranceId, msg.utterance_id);
-            if (!interruptionEnabled) {
+            if (!interruptionEnabled && !msg.lookup_pending) {
               playback.cancel(playback.responseId);
               clearEmptyAssistant();
               setCallState("listening");

@@ -19,6 +19,7 @@ from backend import voice_pipeline as voice_pipeline_module
 from backend.voice_activity import CHECK_INS, VoiceActivity
 from backend.voice_interruption import InterruptionDecision, VoiceInterruptionClassifier
 from backend.voice_response import VoiceResponse, pcm16_to_wav
+from backend.voice_session import STATUS_REPLIES
 
 
 class FakeConnection:
@@ -560,6 +561,32 @@ class RecordingAgent:
         yield {"type": "done", "full_content": self.text}
 
 
+class PendingLookupAgent(RecordingAgent):
+    def __init__(self):
+        super().__init__("Original verified source result.")
+        self.release = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.results = []
+
+    async def astream(self, text, **kwargs):
+        self.calls.append((text, kwargs))
+        if len(self.calls) == 1:
+            yield {"type": "lookup_acknowledgment", "content": "I'll check the documents."}
+            try:
+                await self.release.wait()
+            except asyncio.CancelledError:
+                self.cancelled.set()
+                yield {"type": "token", "content": "Stale source result."}
+                yield {"type": "done", "full_content": "Stale source result."}
+                return
+            self.results.append("original-source-id")
+            yield {"type": "token", "content": self.text}
+            yield {"type": "done", "full_content": self.text}
+        else:
+            yield {"type": "token", "content": "Replacement answer."}
+            yield {"type": "done", "full_content": "Replacement answer."}
+
+
 class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.browser = RecordingBrowser()
@@ -604,6 +631,143 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.stt.event("RealtimeVadSpeechStart")
         await self.stt.event("RealtimeVadSpeechEnd")
         await self.stt.event("RealtimeTranscriptFinal", text, language)
+
+    async def test_status_preserves_lookup_after_progress_playback_finishes(self):
+        for enabled in ("true", "false"):
+            with self.subTest(interruption_enabled=enabled), patch.dict(os.environ, {"VOICE_INTERRUPTION_ENABLED": enabled}):
+                self.agent = PendingLookupAgent()
+                self.classifier.classify.return_value = InterruptionDecision("status", None, 1)
+                await self.start(initial=False, provider="llm_batch")
+                await self.stt.event("RealtimeTranscriptFinal", "What are the hostel fees?")
+                await self.browser.wait_for(lambda: bool(self.browser.sent_audio))
+                await self.browser.command("playback_done", response_id=1)
+                await self.browser_barrier()
+                await self.utterance("how much time?")
+                await self.browser.event("status_reply", 1)
+                await self.browser.wait_for(lambda: len(self.browser.sent_audio) == 2)
+                self.assertEqual(len(self.agent.calls), 1)
+                self.assertFalse(self.agent.cancelled.is_set())
+                self.assertEqual(self.agent.results, [])
+                context = self.classifier.classify.await_args.args[1]
+                self.assertTrue(context["lookup_pending"])
+                self.assertEqual(context["last_user_text"], "What are the hostel fees?")
+                self.assertFalse(any(event["type"] in {"response_cancelled", "tts_done", "agent_done"} for event in self.browser.sent_json))
+                self.agent.release.set()
+                await self.browser.event("tts_done", 1)
+                self.assertEqual(self.agent.results, ["original-source-id"])
+                self.assertEqual([event["full_content"] for event in self.browser.sent_json if event["type"] == "agent_done"], [self.agent.text])
+                self.assertEqual(len(self.client.text_to_speech_streaming.connections), 1)
+                await self.browser.command("end_call")
+                await asyncio.wait_for(self.task, 1)
+                self.browser = RecordingBrowser()
+                self.stt = QueueStt()
+                self.client.speech_to_text_realtime_streaming = OwnedStreamingService(lambda: self.stt)
+                self.client.text_to_speech_streaming = OwnedStreamingService(AutoTts)
+
+    async def test_status_uses_current_call_language_and_keeps_original_context(self):
+        self.agent = PendingLookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("status", None, 1)
+        await self.start(initial=False)
+        await self.stt.event("RealtimeTranscriptFinal", "ਹੋਸਟਲ ਦੀ ਫੀਸ ਕਿੰਨੀ ਹੈ?", "pa-IN")
+        await self.browser.event("agent_progress", 1)
+        await self.utterance("ਹੋਰ ਕਿੰਨਾ ਸਮਾਂ ਲੱਗੇਗਾ?", "pa-IN")
+        await self.browser.event("status_reply", 1)
+        status = next(event for event in self.browser.sent_json if event["type"] == "status_reply")
+        self.assertEqual(status["reply"], STATUS_REPLIES["pa-IN"])
+        self.assertEqual(len(self.agent.calls), 1)
+        self.agent.release.set()
+        await self.browser.event("tts_done", 1)
+        self.assertEqual(self.agent.calls[0][1]["config"]["configurable"]["response_language"], "pa-IN")
+
+    async def test_passive_acknowledgment_during_lookup_preserves_work_without_status_reply(self):
+        self.agent = PendingLookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("acknowledgment", None, 1)
+        await self.start(initial=False)
+        await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+        await self.browser.event("agent_progress", 1)
+        await self.utterance("Okay, thanks.")
+        await self.browser.event("acknowledgment", 1)
+        self.assertEqual(len(self.agent.calls), 1)
+        self.assertFalse(any(event["type"] in {"status_reply", "response_cancelled"} for event in self.browser.sent_json))
+        self.agent.release.set()
+        await self.browser.event("tts_done", 1)
+        self.assertEqual(self.agent.results, ["original-source-id"])
+
+    async def test_explicit_cancel_discards_pending_results_without_a_new_request(self):
+        self.agent = PendingLookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("cancel", None, 1)
+        await self.start(initial=False)
+        await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+        await self.browser.wait_for(lambda: bool(self.browser.sent_audio))
+        await self.utterance("Never mind, stop checking.")
+        await self.browser.event("response_cancelled", 1)
+        await asyncio.wait_for(self.agent.cancelled.wait(), 1)
+        packets = len(self.browser.sent_audio)
+        await self.client.text_to_speech_streaming.connections[0].socket.events.put(AudioOutput(data=AudioOutputData(
+            content_type="audio/wav", audio=base64.b64encode(b"stale-audio").decode(),
+        )))
+        self.agent.release.set()
+        await self.browser_barrier()
+        self.assertEqual(len(self.agent.calls), 1)
+        self.assertEqual(self.agent.results, [])
+        self.assertFalse(any("Stale" in event.get("content", "") for event in self.browser.sent_json))
+        self.assertFalse(any(event["type"] == "agent_done" for event in self.browser.sent_json))
+        self.assertTrue(self.client.text_to_speech_streaming.connections[0].closed)
+        self.assertEqual(len(self.browser.sent_audio), packets)
+
+    async def test_replacement_question_cancels_original_lookup_and_late_results(self):
+        self.agent = PendingLookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("take_turn", None, 1)
+        await self.start(initial=False)
+        await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+        await self.browser.event("agent_progress", 1)
+        await self.utterance("Actually, how long is the MBA programme?")
+        await self.browser.event("tts_done", 2)
+        self.assertTrue(self.agent.cancelled.is_set())
+        self.assertEqual([call[0] for call in self.agent.calls], ["Hostel fees?", "Actually, how long is the MBA programme?"])
+        self.assertFalse(any("Stale" in event.get("content", "") for event in self.browser.sent_json))
+        self.assertEqual([event["full_content"] for event in self.browser.sent_json if event["type"] == "agent_done"], ["Replacement answer."])
+
+    async def test_lookup_finishing_during_status_classification_is_not_replaced(self):
+        self.agent = PendingLookupAgent()
+        classified, release_decision = asyncio.Event(), asyncio.Event()
+
+        async def classify(*args, **kwargs):
+            classified.set()
+            await release_decision.wait()
+            return InterruptionDecision("status", None, 1)
+
+        self.classifier.classify.side_effect = classify
+        await self.start(initial=False)
+        await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+        await self.browser.event("agent_progress", 1)
+        await self.utterance("How much time?")
+        await asyncio.wait_for(classified.wait(), 1)
+        self.agent.release.set()
+        await self.browser.event("agent_done", 1)
+        release_decision.set()
+        await self.browser.event("acknowledgment", 1)
+        await self.browser.event("tts_done", 1)
+        self.assertEqual(len(self.agent.calls), 1)
+        self.assertFalse(any(event["type"] in {"status_reply", "response_cancelled"} for event in self.browser.sent_json))
+
+    async def test_lookup_finishing_before_status_transcript_keeps_original_answer(self):
+        self.agent = PendingLookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("status", None, 1)
+        with patch.dict(os.environ, {"VOICE_INTERRUPTION_ENABLED": "false"}):
+            await self.start(initial=False)
+            await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+            await self.browser.event("agent_progress", 1)
+            await self.stt.event("RealtimeVadSpeechStart")
+            await self.browser.event("vad_speech_start", 1)
+            self.agent.release.set()
+            await self.browser.event("agent_done", 1)
+            await self.stt.event("RealtimeVadSpeechEnd")
+            await self.stt.event("RealtimeTranscriptFinal", "How much time?")
+            await self.browser.event("acknowledgment", 1)
+            self.assertTrue(self.classifier.classify.await_args.args[1]["lookup_pending"])
+            self.assertEqual(len(self.agent.calls), 1)
+            self.assertFalse(any(event["type"] == "response_cancelled" for event in self.browser.sent_json))
 
     async def test_lookup_speech_starts_before_source_arguments_and_answer_finish(self):
         from langchain_core.messages import AIMessageChunk
@@ -657,6 +821,11 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
             tts.configure.assert_awaited_once_with(
                 target_language_code="pa-IN", speaker="shubh", output_audio_codec="wav", speech_sample_rate=22050,
             )
+            self.classifier.classify.return_value = InterruptionDecision("status", None, 1)
+            await self.utterance("ਹੋਰ ਕਿੰਨਾ ਸਮਾਂ ਲੱਗੇਗਾ?", "pa-IN")
+            await self.browser.event("status_reply", 1)
+            read.assert_not_called()
+            self.assertEqual(len(model.calls), 1)
             release.set()
             await self.browser.event("tts_done", 1)
             self.assertEqual(len(model.calls), 2)

@@ -19,6 +19,20 @@ from backend.voice_transport import VoiceTransport
 
 logger = logging.getLogger(__name__)
 
+STATUS_REPLIES = {
+    "en-IN": "I'm still checking.",
+    "hi-IN": "मैं अभी जाँच कर रहा हूँ।",
+    "pa-IN": "ਮੈਂ ਅਜੇ ਜਾਂਚ ਕਰ ਰਿਹਾ ਹਾਂ।",
+    "bn-IN": "আমি এখনও যাচাই করছি।",
+    "gu-IN": "હું હજી તપાસ કરી રહ્યો છું.",
+    "kn-IN": "ನಾನು ಇನ್ನೂ ಪರಿಶೀಲಿಸುತ್ತಿದ್ದೇನೆ.",
+    "ml-IN": "ഞാൻ ഇപ്പോഴും പരിശോധിക്കുകയാണ്.",
+    "mr-IN": "मी अजून तपासत आहे.",
+    "od-IN": "ମୁଁ ଏବେ ବି ଯାଞ୍ଚ କରୁଛି।",
+    "ta-IN": "நான் இன்னும் சரிபார்த்துக் கொண்டிருக்கிறேன்.",
+    "te-IN": "నేను ఇంకా పరిశీలిస్తున్నాను.",
+}
+
 def configured_ms(name, default, minimum=1, maximum=10000):
     try:
         value = int(os.getenv(name, str(default)))
@@ -50,6 +64,7 @@ async def run_voice_session(
     utterance_id = 0
     utterance_open = False
     overlap_response_id = None
+    overlap_lookup_pending = False
     fragments = []
     detected_language = None
     detected_confidence = None
@@ -85,13 +100,13 @@ async def run_voice_session(
         stop_task(grace_task)
         stop_task(watchdog_task)
 
-    async def cancel_response():
+    async def cancel_response(*, text=None):
         if response is None or response.cancelled:
             return
         owner = response
         owner.cancelled = True
         # Announce discard before waiting for provider cleanup.
-        await emit("response_cancelled", owner)
+        await emit("response_cancelled", owner, **({"text": text} if text else {}))
         await owner.cancel()
         if response is owner:
             activity.answering = False
@@ -199,6 +214,7 @@ async def run_voice_session(
                             continue
                         content = content.strip()
                         acknowledged = True
+                        owner.lookup_pending = True
                         previous_lookup_acknowledgment = content
                         await emit("agent_progress", owner, content=content)
                         # Complete the sentence boundary so TTS can send it while
@@ -207,21 +223,26 @@ async def run_voice_session(
                         owner.generated_text = (owner.generated_text + speech)[-6000:]
                         await owner.put_text(speech, flush=True)
                     elif event.get("type") == "token":
+                        owner.lookup_pending = False
                         content = event.get("content", "")
                         answer_text = (answer_text + content)[-6000:]
                         owner.generated_text = (owner.generated_text + content)[-6000:]
                         await emit("agent_token", owner, content=content)
                         await owner.put_text(content)
                     elif event.get("type") == "done":
+                        owner.lookup_pending = False
                         completed = True
                         await emit("agent_done", owner, full_content=event.get("full_content", ""))
                         recent_history.append({"role": "assistant", "text": owner.generated_text[-800:]})
                         del recent_history[:-6]
+                    elif event.get("type") == "tool_call":
+                        owner.lookup_pending = True
                 if not completed and owns(owner):
                     await emit("agent_done", owner, full_content=answer_text)
                 await owner.text_queue.put(None)
             finally:
                 if owns(owner):
+                    owner.lookup_pending = False
                     activity.answering = False
                     activity.touch()
 
@@ -249,11 +270,12 @@ async def run_voice_session(
             owner.task = asyncio.create_task(run())
 
     async def accept_turn(text, detected, confidence):
-        nonlocal last_user_text, fragments, overlap_response_id, utterance_open
+        nonlocal last_user_text, fragments, overlap_response_id, overlap_lookup_pending, utterance_open
         stop_timers()
         stop_task(decision_task)
         fragments = []
         overlap_response_id = None
+        overlap_lookup_pending = False
         utterance_open = False
         activity.user_speaking = False
         activity.awaiting_transcript = False
@@ -266,34 +288,70 @@ async def run_voice_session(
         await start_response(text, response_language, accepted=True, accepted_uid=utterance_id)
 
     async def classify_utterance(uid, owner, text, detected, confidence):
-        nonlocal fragments, overlap_response_id, utterance_open
+        nonlocal classifier, fragments, overlap_response_id, overlap_lookup_pending, utterance_open
         context = {
             "assistant_text": owner.generated_text,
             "recent_history": list(recent_history),
             "last_user_text": last_user_text,
             "overlap": True,
+            "lookup_pending": owner.lookup_pending or overlap_lookup_pending,
             "thread_id": thread_id,
         }
         try:
+            if classifier is None:
+                classifier = classifier_factory(timeout=timeout)
             # Defend the call lifecycle even if an injected classifier misses its deadline.
             result = await asyncio.wait_for(classifier.classify(
                 text, context, language=detected,
                 response_id=owner.response_id, utterance_id=uid,
             ), timeout=timeout)
             takes_turn = result.takes_turn
+            choice = result.choice
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - External provider/socket boundary.
             logger.debug("Voice boundary failure: %s", type(error).__name__)
             takes_turn = True
+            choice = "take_turn"
         if uid != utterance_id or not owns(owner) or activity.user_speaking:
             return
         stop_timers()
-        if takes_turn:
+        if choice == "cancel":
+            fragments = []
+            overlap_response_id = None
+            overlap_lookup_pending = False
+            utterance_open = False
+            activity.interruption_pending = False
+            recent_history.append({"role": "user", "text": text[-800:]})
+            del recent_history[:-6]
+            await cancel_response(text=text)
+        elif choice == "status":
+            fragments = []
+            overlap_response_id = None
+            overlap_lookup_pending = False
+            utterance_open = False
+            await resume(uid)
+            # The original lookup may finish while classification is in flight.
+            # Never claim it is still pending after its answer has started.
+            if owner.lookup_pending and owns(owner):
+                reply = STATUS_REPLIES.get(owner.language, STATUS_REPLIES["en-IN"])
+                owner.generated_text = (owner.generated_text + reply + " ")[-6000:]
+                await owner.put_text(reply + " ", flush=True)
+                if owns(owner):
+                    await emit("status_reply", owner, text=text, reply=reply, utterance_id=uid)
+                    recent_history.extend([
+                        {"role": "user", "text": text[-800:]},
+                        {"role": "assistant", "text": reply},
+                    ])
+                    del recent_history[:-6]
+            else:
+                await emit("acknowledgment", owner, text=text, utterance_id=uid)
+        elif takes_turn:
             await accept_turn(text, detected, confidence)
         else:
             fragments = []
             overlap_response_id = None
+            overlap_lookup_pending = False
             utterance_open = False
             await emit("acknowledgment", owner, text=text, utterance_id=uid)
             await resume(uid)
@@ -306,7 +364,7 @@ async def run_voice_session(
         text = " ".join(fragments)
         if not text:
             return
-        if enabled and owner and owns(owner) and overlap_response_id == owner.response_id:
+        if owner and owns(owner) and (enabled or owner.lookup_pending or overlap_lookup_pending) and overlap_response_id == owner.response_id:
             activity.interruption_pending = True
             activity.touch()
             await emit("interruption_pending", owner, utterance_id=utterance_id)
@@ -335,7 +393,7 @@ async def run_voice_session(
         watchdog_task = launch(transcript_watchdog(uid))
 
     async def handle_stt_events():
-        nonlocal utterance_id, utterance_open, overlap_response_id
+        nonlocal utterance_id, utterance_open, overlap_response_id, overlap_lookup_pending
         nonlocal detected_language, detected_confidence
         nonlocal decision_task
         try:
@@ -354,17 +412,20 @@ async def run_voice_session(
                     activity.user_speaking = True
                     activity.awaiting_transcript = False
                     audible = activity.playback_active or activity.playback_paused
+                    pending_lookup = bool(response and owns(response) and response.lookup_pending)
                     if not fragments:
                         overlap_response_id = None
-                    if response and owns(response) and audible:
+                        overlap_lookup_pending = False
+                    if response and owns(response) and (audible or pending_lookup):
                         overlap_response_id = response.response_id
-                    if enabled and overlap_response_id is not None:
+                        overlap_lookup_pending = overlap_lookup_pending or pending_lookup
+                    if (enabled or pending_lookup) and overlap_response_id is not None:
                         activity.interruption_pending = True
                         # Preserve playback until Jev decides unless explicitly opted in.
                         if speculative_pause:
                             schedule_grace(utterance_id)
-                    await emit("vad_speech_start", response, utterance_id=utterance_id)
-                    if not enabled:
+                    await emit("vad_speech_start", response, utterance_id=utterance_id, lookup_pending=pending_lookup)
+                    if not enabled and not pending_lookup:
                         await cancel_response()
                 elif event_type == "RealtimeVadSpeechEnd":
                     activity.user_speaking = False
@@ -383,6 +444,7 @@ async def run_voice_session(
                             stop_task(grace_task)
                             utterance_open = False
                             overlap_response_id = None
+                            overlap_lookup_pending = False
                             await resume(utterance_id)
                         continue
                     if not utterance_open or (decision_task and not decision_task.done()):
@@ -390,9 +452,10 @@ async def run_voice_session(
                         stop_task(decision_task)
                         stop_task(grace_task)
                         if not utterance_open and response and owns(response) and (
-                            activity.playback_active or activity.playback_paused
+                            activity.playback_active or activity.playback_paused or response.lookup_pending
                         ):
                             overlap_response_id = response.response_id
+                            overlap_lookup_pending = response.lookup_pending
                         utterance_open = True
                     fragments.append(transcript)
                     detected_language = getattr(event, "language", None)
