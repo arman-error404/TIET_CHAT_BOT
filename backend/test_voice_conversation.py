@@ -142,6 +142,7 @@ class BrowserConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.ask("Let's discuss hostels.")
         await self.event("tts_done", self.base + 1)
         count = self.audio_count()
+        self.script(turn("reply", "Verified scholarships answer."))
         self.release.set()
         await asyncio.wait_for(self.conversation.lookups["1"].task, 1)
         await old.speak("Stale scholarship audio.")
@@ -149,8 +150,7 @@ class BrowserConversationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.audio_count(), count)
         self.assertFalse(any(item["type"] == "agent_done" and item.get("response_id") == self.base
                              for item in self.events))
-        self.script(turn("resume", "I have those scholarship details now.", lookup_id="1"),
-                    turn("reply", "Verified scholarships answer."))
+        self.script(turn("resume", "I have those scholarship details now.", lookup_id="1"))
         await self.ask("Back to scholarships.")
         await self.event("tts_done", self.base + 2)
         self.assertEqual(self.normal.index.read.call_count, 1)

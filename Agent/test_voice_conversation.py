@@ -109,6 +109,7 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         await self.detach()
         self.script(turn("reply", "What would you like to know about hostels?"))
         events = await self.collect("Let's talk about hostels.")
+        self.script(turn("reply", "Scholarship answer."))
         self.release.set()
         await asyncio.wait_for(self.job.task, 1)
         self.assertEqual(self.job.status, "ready")
@@ -116,12 +117,11 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         calls_before = len(self.model.calls)
         await asyncio.sleep(0)
         self.assertEqual(len(self.model.calls), calls_before)  # Ready does not trigger unsolicited speech.
-        self.script(turn("resume", "I have those details now.", lookup_id="1"),
-                    turn("reply", "Scholarship answer."))
+        self.script(turn("resume", "I have those details now.", lookup_id="1"))
         resumed = await self.collect("Back to scholarships.")
         self.assertEqual(resumed[-1]["full_content"], "Scholarship answer.")
         self.assertEqual(self.agent.index.read.call_count, 1)
-        self.assertIn("Scholarships?", self.model.calls[-1][0][1].content)
+        self.assertIn("Scholarships?", self.model.calls[-2][0][1].content)
 
     async def test_explicit_cancel_invalidates_late_results(self):
         await self.start_held_lookup()
@@ -160,7 +160,8 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             events = await self.collect("Scholarships?")
         self.assertEqual(len(self.model.calls), 2)
         self.assertEqual(events[-1]["full_content"], "I couldn't check those details.")
-        self.assertEqual(self.conversation.lookups["1"].status, "failed")
+        self.assertEqual(self.conversation.lookups["1"].status, "ready")
+        self.assertIn("failed", self.conversation.lookups["1"].limitation)
 
     async def test_unknown_sources_never_start_read(self):
         self.script(turn("lookup", "I'll check.", ["invented"]),
@@ -251,8 +252,10 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
     async def test_new_factual_topic_has_independent_lookup(self):
         await self.start_held_lookup()
         await self.detach()
-        # Let the old read complete while the new question selects other sources.
+        # Complete the parked answer without speaking it before the next lookup.
+        self.script(turn("reply", "Scholarship answer."))
         self.release.set()
+        await self.job.task
         self.script(turn("lookup", "I'll check hostel details.", self.sources[2:4]),
                     turn("reply", "Hostel answer."))
         events = await self.collect("Hostels?")
@@ -270,17 +273,18 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         events = await asyncio.wait_for(self.first, 1)
         self.release.set()
         await asyncio.sleep(0.02)
-        self.assertEqual(self.job.status, "failed")
+        self.assertEqual(self.job.status, "ready")
+        self.assertIn("failed", self.job.limitation)
         self.assertEqual(self.job.evidence, [])
         self.assertEqual(events[-1]["full_content"], "I couldn't verify that information.")
 
     async def test_status_finishing_after_read_does_not_say_still_checking(self):
         await self.start_held_lookup()
         await self.detach()
+        self.script(turn("reply", "The scholarship details are ready."))
         self.release.set()
         await self.job.task
-        self.script(turn("wait", "I'm still checking.", lookup_id="1"),
-                    turn("reply", "The scholarship details are ready."))
+        self.script(turn("wait", "I'm still checking.", lookup_id="1"))
         events = await self.collect("How much time?")
         self.assertFalse(any(event.get("content") == "I'm still checking." for event in events))
         self.assertEqual(events[-1]["full_content"], "The scholarship details are ready.")
@@ -307,3 +311,65 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.script(turn("reply", "How can I help?"))
         await self.collect("What?")
         self.assertIn('"text":"Hello"', self.model.calls[-1][0][1].content)
+
+    async def test_status_preserves_answer_model_already_generating(self):
+        started, release, cancelled = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        sources = self.sources[:1]
+
+        class HeldAnswerModel(ScriptedModel):
+            def bind_tools(self, tools, **options):
+                parent = self
+
+                class Binding:
+                    async def astream(self, messages, **kwargs):
+                        parent.calls.append((list(messages), options, tools))
+                        if len(parent.calls) == 1:
+                            yield turn("lookup", "I'll check.", sources)
+                        elif len(parent.calls) == 2:
+                            yield AIMessageChunk(content="", tool_call_chunks=[{
+                                "name": "voice_turn", "id": "answer", "index": 0,
+                                "args": '{"action":"reply","reply":"Verified',
+                            }])
+                            started.set()
+                            try:
+                                await release.wait()
+                            except asyncio.CancelledError:
+                                cancelled.set()
+                                raise
+                            yield AIMessageChunk(content="", tool_call_chunks=[{
+                                "name": None, "id": None, "index": 0,
+                                "args": ' answer.","source_ids":[],"lookup_id":null}',
+                            }])
+                        else:
+                            yield turn("wait", "I'm finishing your scholarship answer.", lookup_id="1")
+
+                return Binding()
+
+        self.model = HeldAnswerModel([])
+        self.agent.model = self.model
+        original = asyncio.create_task(self.collect("Scholarships?"))
+        await asyncio.wait_for(started.wait(), 1)
+        job = self.conversation.lookups["1"]
+        original.cancel()
+        await asyncio.gather(original, return_exceptions=True)
+        self.assertFalse(job.task.done())
+        self.assertFalse(cancelled.is_set())
+        status = asyncio.create_task(self.collect("How much time?"))
+        while len(self.model.calls) < 3:
+            await asyncio.sleep(0)
+        release.set()
+        events = await asyncio.wait_for(status, 1)
+        self.assertEqual(events[-1]["full_content"], "Verified answer.")
+        self.assertEqual(len(self.model.calls), 3)  # No restarted answer call.
+        self.assertFalse(cancelled.is_set())
+
+    async def test_cached_answer_in_new_language_reuses_sources(self):
+        self.script(turn("lookup", "I'll check.", self.sources[:1]), turn("reply", "Punjabi answer."))
+        with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
+            await self.collect("Scholarships?")
+            self.script(turn("resume", "I'll explain in Hindi.", lookup_id="1"), turn("reply", "हिंदी उत्तर।"))
+            events = [event async for event in self.conversation.astream("Hindi please.", language="hi-IN")]
+            read.assert_called_once()
+        self.assertEqual(events[-1]["full_content"], "हिंदी उत्तर।")
+        self.assertEqual(len(self.model.calls), 4)
+        self.assertIn("Hindi", self.model.calls[-1][0][0].content)
