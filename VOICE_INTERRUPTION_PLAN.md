@@ -94,7 +94,8 @@ Current status regressions use injected classifier, STT, and TTS fixtures on the
 They verify preserved source selection and results, localized replies, quiet lookup gaps, completion races, passive acknowledgments, cancellation, replacement questions, and rejected late results/audio.
 These mocked checks do not constitute integrated microphone/browser playback or real phone-call validation.
 Separate live Jev checks passed for eight generated utterances covering status, acknowledgment, cancellation, replacement, a programme-duration question, a negated stop request, and Hindi/Punjabi status questions.
-Live Sarvam checks verify short-phrase flushing separately from status intent classification.
+Earlier live Sarvam checks verified short-phrase flushing separately from status intent classification.
+The fresh TTS retest after status integration was blocked by Sarvam error 402, reporting exhausted API credits; it provides no new audio validation.
 
 ## Playback and decision sequence
 

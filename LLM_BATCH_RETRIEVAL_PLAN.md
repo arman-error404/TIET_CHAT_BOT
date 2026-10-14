@@ -123,5 +123,6 @@ All six live cases returned acknowledgment audio before answer release and recei
 Buffered-provider regressions cover early audio, completion ordering, pause/resume, and cancellation.
 Status regressions use mocked STT/TTS and classifier results on browser and Twilio paths to verify original source results, quiet gaps, completion races, cancellation, replacement questions, and stale output rejection.
 Separate live Jev checks passed eight synthetic intent cases, including Hindi and Punjabi status questions; they do not constitute a real phone or microphone call.
+The fresh Sarvam retest after status integration returned error 402 with exhausted API credits, so the earlier successful short-phrase checks remain the available live TTS evidence.
 These separate provider probes do not verify integrated microphone input, real phone or browser playback, or comparative audible latency.
 Evaluate warm and cold calls using the same corpus, question, conversation, and speech settings before claiming faster responses or promoting the default.
