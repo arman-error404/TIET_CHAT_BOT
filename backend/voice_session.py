@@ -207,7 +207,7 @@ async def run_voice_session(
             if previous_lookup_acknowledgment:
                 turn_config["previous_lookup_acknowledgment"] = previous_lookup_acknowledgment
             try:
-                stream = (conversation.astream(text, language=response_language) if conversation
+                stream = (conversation.astream(text, language=response_language, accepted=True) if conversation
                           else voice_agent.astream(text, config={"configurable": turn_config}))
                 async with aclosing(stream):
                     async for event in stream:
@@ -303,6 +303,10 @@ async def run_voice_session(
         last_user_text = text
         recent_history.append({"role": "user", "text": text[-800:]})
         del recent_history[:-6]
+        if conversation:
+            # Accepted caller context belongs to the call, even if the speech
+            # provider is still connecting when the next utterance arrives.
+            conversation.accept_user_turn(text)
         await start_response(text, response_language, accepted=True, accepted_uid=utterance_id)
 
     async def classify_utterance(uid, owner, text, detected, confidence):
@@ -614,6 +618,13 @@ async def run_voice_session(
             await response.cancel()
         if conversation:
             await conversation.aclose()
+        else:
+            forget = getattr(voice_agent, "forget_thread", None)
+            if callable(forget):
+                try:
+                    await asyncio.wait_for(forget(thread_id), timeout=2)
+                except Exception as error:  # noqa: BLE001 - History cleanup must not block socket teardown.
+                    logger.debug("Voice history cleanup failed: %s", type(error).__name__)
         if classifier:
             try:
                 await asyncio.wait_for(classifier.aclose(), timeout=2)
