@@ -32,10 +32,10 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 # Provider configuration must be loaded before importing the agent.
-from Agent.graph import Agent
-from Agent.prompts.prompts import voice_assistant_system_prompt
-from backend.twilio_routes import configure_telephony
-from backend.twilio_routes import router as telephony_router
+from Agent.graph import Agent  # noqa: E402
+from Agent.prompts.prompts import voice_assistant_system_prompt  # noqa: E402
+from backend.twilio_routes import configure_telephony  # noqa: E402
+from backend.twilio_routes import router as telephony_router  # noqa: E402
 
 # ──────────────────────────────────────────────
 #  Shared instances (created once on startup)

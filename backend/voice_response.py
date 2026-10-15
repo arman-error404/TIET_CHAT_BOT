@@ -7,6 +7,7 @@ import logging
 import re
 import struct
 import wave
+from collections import deque
 from dataclasses import dataclass, field
 
 from sarvamai.types.audio_output import AudioOutput
@@ -14,6 +15,12 @@ from sarvamai.types.audio_output import AudioOutput
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 2
+TTS_CONFIGURATION_TIMEOUT_SECONDS = 15
+
+
+@dataclass(frozen=True)
+class _FlushText:
+    text: str
 
 
 def _has_alphanumeric_text(text: str) -> bool:
@@ -42,21 +49,28 @@ class VoiceResponse:
     generated_text: str = ""
     audio_sent: bool = False
     playback_complete: bool = False
+    lookup_pending: bool = False
 
     def __post_init__(self):
         self.playable.set()
 
-    async def put_text(self, text):
+    async def put_text(self, text, *, flush=False):
         # Bound token size as well as queue length, including oversized tool output.
         for offset in range(0, len(text), 400):
-            await self.text_queue.put(text[offset:offset + 400])
+            chunk = text[offset:offset + 400]
+            # Keep a short utterance and its flush atomic across speech writers.
+            await self.text_queue.put(_FlushText(chunk) if flush and offset + 400 >= len(text) else chunk)
+        if flush and not text:
+            await self.text_queue.put(_FlushText(""))
 
     async def cancel(self):
         # Invalidate before awaiting: a collector already holding audio cannot send it.
         self.cancelled = True
+        self.lookup_pending = False
         self.playable.set()
         if self.task and not self.task.done():
-            self.task.cancel()
+            if not self.task.cancelling():
+                self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
         while not self.text_queue.empty():
             self.text_queue.get_nowait()
@@ -76,12 +90,16 @@ async def synthesize_response(response, client, send_json, send_audio, on_audio,
         model="bulbul:v3", send_completion_event="true",
     )
     children = []
+    completions = deque()
     try:
         tts = await asyncio.wait_for(connection.__aenter__(), timeout=15)
-        await tts.configure(
-            target_language_code=response.language, speaker="shubh",
-            output_audio_codec=audio_format.output_encoding,
-            speech_sample_rate=audio_format.output_sample_rate,
+        await asyncio.wait_for(
+            tts.configure(
+                target_language_code=response.language, speaker="shubh",
+                output_audio_codec=audio_format.output_encoding,
+                speech_sample_rate=audio_format.output_sample_rate,
+            ),
+            timeout=TTS_CONFIGURATION_TIMEOUT_SECONDS,
         )
 
         async def convert(text):
@@ -93,13 +111,21 @@ async def synthesize_response(response, client, send_json, send_audio, on_audio,
             buffer = ""
             while not response.cancelled:
                 token = await response.text_queue.get()
-                if token is None:
+                if isinstance(token, _FlushText):
+                    buffer += token.text
+                if token is None or isinstance(token, _FlushText):
                     if _has_alphanumeric_text(buffer):
                         await convert(buffer.strip())
+                    buffer = ""
                     await response.playable.wait()
                     if not response.cancelled:
+                        # Sarvam emits a final event for each flush. Only the
+                        # terminal flush completes the browser/phone response.
+                        completions.append(token is None)
                         await tts.flush()
-                    return
+                    if token is None:
+                        return
+                    continue
                 buffer += token
                 while buffer:
                     boundary = re.search(r"[.!?।]\s", buffer)
@@ -143,6 +169,8 @@ async def synthesize_response(response, client, send_json, send_audio, on_audio,
                             audio_format.output_sample_rate,
                         ))
                 elif type(event).__name__ == "EventResponse" and event.data.event_type == "final":
+                    if completions and not completions.popleft():
+                        continue
                     await send_json({"type": "tts_done", "response_id": response.response_id})
                     return
                 elif type(event).__name__ == "ErrorResponse":

@@ -20,6 +20,8 @@ router = APIRouter(prefix="/api/telephony")
 VOICE_PATH = "/api/telephony/voice"
 MEDIA_PATH = "/api/telephony/media"
 STREAM_STATUS_PATH = "/api/telephony/stream-status"
+MAX_WEBHOOK_BYTES = 16384
+WEBHOOK_BODY_TIMEOUT = 5
 
 
 class TelephonyRuntime:
@@ -54,12 +56,23 @@ async def signed_form(request, runtime):
     if not request.headers.get("x-twilio-signature"):
         raise HTTPException(status_code=403, detail="Twilio signature is required")
     length = request.headers.get("content-length", "0")
-    if not length.isdecimal() or int(length) > 16384:
+    if not length.isdecimal() or int(length) > MAX_WEBHOOK_BYTES:
         raise HTTPException(status_code=413, detail="Webhook too large")
-    body = await request.body()
-    if len(body) > 16384:
-        raise HTTPException(status_code=413, detail="Webhook too large")
-    params = await request.form()
+    body = bytearray()
+    try:
+        async with asyncio.timeout(WEBHOOK_BODY_TIMEOUT):
+            async for chunk in request.stream():
+                if len(body) + len(chunk) > MAX_WEBHOOK_BYTES:
+                    raise HTTPException(status_code=413, detail="Webhook too large")
+                body.extend(chunk)
+    except TimeoutError as error:
+        raise HTTPException(status_code=408, detail="Webhook body timed out") from error
+
+    async def replay_body():
+        return {"type": "http.request", "body": bytes(body), "more_body": False}
+
+    # Parse the bounded original bytes using the same form parser and headers.
+    params = await Request(request.scope, receive=replay_body).form()
     if not valid_signature(
         runtime.settings, request.url.path, request.headers.get("x-twilio-signature"),
         params, query=request.url.query,

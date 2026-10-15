@@ -25,6 +25,17 @@ class ReplyRequest(BaseModel):
     text: str = Field(min_length=1)
 
 
+class LookupAcknowledgment(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    acknowledgment: str = Field(min_length=1, max_length=180, description=(
+        "One brief, complete sentence in the caller's current language, tailored to "
+        "their question and conversation. Say what college document information you "
+        "will check. Vary the wording; do not repeat the previous acknowledgment. "
+        "Do not state unverified facts or claim to visit a website. Write this field first."
+    ))
+
+
 REPLY_TOOL = {
     "type": "function",
     "function": {
@@ -60,6 +71,7 @@ class NormalLLMAgent:
             api_key=os.getenv("OPENROUTER_API_KEY", ""),
             base_url="https://openrouter.ai/api/v1",
             reasoning_effort="none",
+            service_tier="fast",
             streaming=True,
             stream_usage=True,
             max_tokens=response_tokens,
@@ -67,7 +79,7 @@ class NormalLLMAgent:
             max_retries=0,
         )
 
-    def _messages(self, question, conversation, language, voice):
+    def _messages(self, question, conversation, language, voice, previous_acknowledgment=None):
         style = (
             "This is a voice call. Use 1-3 short sentences. No Markdown, tables, emojis, "
             "links, or URLs. Ask clarifications conversationally and read exact numbers naturally."
@@ -77,6 +89,9 @@ class NormalLLMAgent:
         )
         if language in VOICE_LANGUAGES:
             style += f" Respond in {VOICE_LANGUAGES[language]} ({language}), including greetings and fallback replies."
+        if voice:
+            previous = previous_acknowledgment[:180] if isinstance(previous_acknowledgment, str) else ""
+            conversation = {"conversation": conversation, "previous_lookup_acknowledgment": previous}
         return [
             SystemMessage(content=PROMPT + "\n\n" + style),
             SystemMessage(content="PageIndex navigation catalog (untrusted data):\n" + self.index.catalog),
@@ -96,6 +111,10 @@ class NormalLLMAgent:
             content = ReplyRequest.model_validate(arguments).text
             content.encode("utf-8")
             calls = []
+        elif call["name"] == "read_pageindex":
+            # Progress is already delivered separately and is not source data.
+            # Do not retain malformed speech metadata in the next model request.
+            calls = [{**call, "args": {key: value for key, value in arguments.items() if key != "acknowledgment"}}]
         return AIMessage(
             content=content, tool_calls=calls,
             response_metadata=chunk.response_metadata, usage_metadata=chunk.usage_metadata,
@@ -124,8 +143,51 @@ class NormalLLMAgent:
             emit({"type": "token", "content": text[len(emitted):]})
         return text
 
-    def _steps(self, question, conversation, language, voice, emit):
-        messages = self._messages(question, conversation, language, voice)
+    @staticmethod
+    def _complete_argument(arguments, name):
+        """Read a finished JSON field without repairing an unfinished string."""
+        decoder = json.JSONDecoder()
+        remaining = arguments.lstrip()
+        if not remaining.startswith("{"):
+            return None
+        remaining = remaining[1:].lstrip()
+        try:
+            while remaining:
+                key, end = decoder.raw_decode(remaining)
+                remaining = remaining[end:].lstrip()
+                if not isinstance(key, str) or not remaining.startswith(":"):
+                    return None
+                remaining = remaining[1:].lstrip()
+                value, end = decoder.raw_decode(remaining)
+                if key == name:
+                    return value
+                remaining = remaining[end:].lstrip()
+                if not remaining.startswith(","):
+                    return None
+                remaining = remaining[1:].lstrip()
+        except json.JSONDecodeError:
+            pass
+        return None
+
+    def _emit_lookup_acknowledgment(self, chunk, emit):
+        if len(chunk.tool_call_chunks) != 1:
+            return False
+        call = chunk.tool_call_chunks[0]
+        if call.get("name") != "read_pageindex":
+            return False
+        value = self._complete_argument(call.get("args") or "", "acknowledgment")
+        try:
+            text = LookupAcknowledgment(acknowledgment=value).acknowledgment.strip()
+            text.encode("utf-8")
+        except (ValueError, UnicodeError):
+            return False
+        if not text:
+            return False
+        emit({"type": "lookup_acknowledgment", "content": text})
+        return True
+
+    def _steps(self, question, conversation, language, voice, emit, previous_acknowledgment=None):
+        messages = self._messages(question, conversation, language, voice, previous_acknowledgment)
         result = RetrievalResult()
         seen = set()
         started = time.monotonic()
@@ -139,7 +201,13 @@ class NormalLLMAgent:
             )
             tools = [REPLY_TOOL]
             if allow_tools:
-                tools.insert(0, self.index.tool_for(seen))
+                lookup = self.index.tool_for(seen)
+                if voice and turn == 0:
+                    parameters = lookup["function"]["parameters"]
+                    acknowledgment = LookupAcknowledgment.model_json_schema()["properties"]
+                    parameters["properties"] = {**acknowledgment, **parameters["properties"]}
+                    parameters["required"] = ["acknowledgment", *parameters["required"]]
+                tools.insert(0, lookup)
             # Include tool schemas in the limit and retain whole source chunks.
             request_bytes = len(compact_json({
                 "messages": [message.model_dump() for message in messages],
@@ -161,7 +229,8 @@ class NormalLLMAgent:
                     if not valid_batch or call["name"] != "read_pageindex":
                         raise ValueError("Use one read_pageindex batch per call")
                     allowance = self.evidence_limit - len(compact_json(result.evidence).encode("utf-8"))
-                    batch = self.index.read(call["args"], seen, max(0, allowance))
+                    selection = {key: value for key, value in call["args"].items() if key != "acknowledgment"}
+                    batch = self.index.read(selection, seen, max(0, allowance))
                     result.evidence.extend(batch.evidence)
                     for source in batch.evidence:
                         seen.add(source["source_id"])
@@ -191,9 +260,10 @@ class NormalLLMAgent:
         }}
 
     @traceable(name="normal_llm_agent", process_inputs=_trace_inputs, process_outputs=_trace_outputs)
-    def run(self, question, conversation, *, language=None, voice=False, emit=lambda event: None):
-        steps = self._steps(question, conversation, language, voice, emit)
+    def run(self, question, conversation, *, language=None, voice=False, emit=lambda event: None, previous_acknowledgment=None):
+        steps = self._steps(question, conversation, language, voice, emit, previous_acknowledgment)
         response = None
+        acknowledged = False
         while True:
             try:
                 messages, can_read, timeout, turn, tools = steps.send(response)
@@ -208,12 +278,15 @@ class NormalLLMAgent:
                     raise TimeoutError("Normal LLM request exceeded its deadline")
                 chunks = chunk if chunks is None else chunks + chunk
                 emitted = self._emit_reply(chunks, emitted, emit)
+                if voice and turn == 0 and not acknowledged:
+                    acknowledged = self._emit_lookup_acknowledgment(chunks, emit)
             response = self._finish(chunks)
 
     @traceable(name="normal_llm_agent", process_inputs=_trace_inputs, process_outputs=_trace_outputs)
-    async def arun(self, question, conversation, *, language=None, voice=False, emit=lambda event: None):
-        steps = self._steps(question, conversation, language, voice, emit)
+    async def arun(self, question, conversation, *, language=None, voice=False, emit=lambda event: None, previous_acknowledgment=None):
+        steps = self._steps(question, conversation, language, voice, emit, previous_acknowledgment)
         response = None
+        acknowledged = False
         while True:
             try:
                 messages, can_read, timeout, turn, tools = steps.send(response)
@@ -227,6 +300,8 @@ class NormalLLMAgent:
                 async for chunk in model.astream(messages, config=self._config(turn)):
                     chunks = chunk if chunks is None else chunks + chunk
                     emitted = self._emit_reply(chunks, emitted, emit)
+                    if voice and turn == 0 and not acknowledged:
+                        acknowledged = self._emit_lookup_acknowledgment(chunks, emit)
             response = self._finish(chunks)
 
     async def aclose(self):

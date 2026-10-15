@@ -4,6 +4,7 @@ import { useRef, useState, useCallback, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import VoiceOrb from "./VoiceOrb";
 import { createVoicePlayback, VOICE_PROTOCOL_VERSION } from "../lib/voicePlayback.mjs";
+import { handleVoiceSpeechStart, sendVoiceInput } from "../lib/voiceInput.mjs";
 
 const API_URL = process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000";
 
@@ -82,7 +83,7 @@ export default function CallOverlay({ isOpen, onClose, retrievalProvider = "deci
 
 
 // ── Start raw PCM audio capture → WebSocket ──
-const startAudioCapture = useCallback((stream, ws) => {
+const startAudioCapture = useCallback((stream, ws, onError) => {
   // Use default AudioContext sample rate (browser picks its native rate).
   // We'll resample to 16 kHz ourselves rather than trusting the hint.
   const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
@@ -133,7 +134,7 @@ const startAudioCapture = useCallback((stream, ws) => {
     accumBuffer = accumBuffer.slice(consumed);
 
     const pcm16Bytes = float32ToPcm16(output);
-    ws.send(pcm16Bytes);
+    try { sendVoiceInput(ws, pcm16Bytes); } catch (error) { onError(error); }
   };
 
   gainNode.connect(processor);
@@ -230,6 +231,18 @@ const startAudioCapture = useCallback((stream, ws) => {
         }
         assistantMsgId = null;
       };
+      const moveEmptyAssistantToEnd = () => {
+        const ownedMessageId = assistantMsgId;
+        if (!ownedMessageId) return;
+        setCallMessages((messages) => {
+          const index = messages.findIndex((message) => message.id === ownedMessageId);
+          if (index < 0 || messages[index].text) return messages;
+          const next = messages.slice();
+          const [placeholder] = next.splice(index, 1);
+          next.push(placeholder);
+          return next;
+        });
+      };
       const acceptsUtterance = (msg) => {
         if (!playback.accepts(msg.response_id)) return false;
         if (Number.isInteger(msg.utterance_id) && msg.utterance_id < utteranceId) return false;
@@ -240,7 +253,7 @@ const startAudioCapture = useCallback((stream, ws) => {
       ws.onopen = () => {
         if (!isCurrentSession()) return;
         ws.send(JSON.stringify({ type: "start_call", protocol_version: VOICE_PROTOCOL_VERSION, thread_id: threadIdRef.current }));
-        try { startAudioCapture(stream, ws); } catch (error) { failCall(error.message); }
+        try { startAudioCapture(stream, ws, (error) => failCall(error.message)); } catch (error) { failCall(error.message); }
       };
       ws.onmessage = (event) => {
         if (!isCurrentSession()) return;
@@ -273,9 +286,14 @@ const startAudioCapture = useCallback((stream, ws) => {
             decisionPending = false;
             break;
           case "response_cancelled":
+            if (!playback.accepts(msg.response_id)) break;
+            // cancel() emits a playback state synchronously, so clear the pending
+            // decision first or its onState callback will leave the UI processing.
+            decisionPending = false;
+            userSpeaking = false;
             if (!playback.cancel(msg.response_id)) break;
             clearEmptyAssistant();
-            decisionPending = false;
+            if (msg.text) appendUser(msg.text);
             break;
           case "transcript":
             if (!playback.accepts(msg.response_id)) break;
@@ -294,7 +312,19 @@ const startAudioCapture = useCallback((stream, ws) => {
             userSpeaking = false;
             decisionPending = false;
             appendUser(msg.text);
+            moveEmptyAssistantToEnd();
             setCallState(playback.playing ? "speaking" : "listening");
+            break;
+          case "status_reply":
+            if (!acceptsUtterance(msg)) break;
+            userSpeaking = false;
+            decisionPending = false;
+            appendUser(msg.text);
+            if (msg.reply) setCallMessages((messages) => [...messages, {
+              id: crypto.randomUUID(), role: "assistant", text: msg.reply,
+            }]);
+            moveEmptyAssistantToEnd();
+            setCallState(playback.playing ? "speaking" : "thinking");
             break;
           case "interruption_pending":
             if (!acceptsUtterance(msg)) break;
@@ -311,6 +341,17 @@ const startAudioCapture = useCallback((stream, ws) => {
             decisionPending = false;
             playback.resume(msg.response_id, msg.utterance_id);
             break;
+          case "agent_progress":
+            if (!playback.accepts(msg.response_id)) break;
+            clearEmptyAssistant();
+            assistantMsgId = crypto.randomUUID();
+            {
+              const ownedMessageId = assistantMsgId;
+              setCallMessages((messages) => [...messages, {
+                id: crypto.randomUUID(), role: "assistant", text: msg.content,
+              }, { id: ownedMessageId, role: "assistant", text: "" }]);
+            }
+            break;
           case "agent_token":
             if (!playback.accepts(msg.response_id) || !assistantMsgId) break;
             {
@@ -320,7 +361,11 @@ const startAudioCapture = useCallback((stream, ws) => {
             }
             break;
           case "agent_done":
-            if (!playback.accepts(msg.response_id) || !assistantMsgId || !msg.full_content) break;
+            if (!playback.accepts(msg.response_id) || !assistantMsgId) break;
+            if (!msg.full_content) {
+              clearEmptyAssistant();
+              break;
+            }
             {
               const ownedMessageId = assistantMsgId;
               setCallMessages((messages) => messages.map((message) => message.id === ownedMessageId && !message.text
@@ -337,18 +382,20 @@ const startAudioCapture = useCallback((stream, ws) => {
           case "vad_speech_start":
             userSpeaking = true;
             if (Number.isInteger(msg.utterance_id)) utteranceId = Math.max(utteranceId, msg.utterance_id);
-            if (!interruptionEnabled) {
-              playback.cancel(playback.responseId);
-              clearEmptyAssistant();
-              setCallState("listening");
-            } else if (!playback.playing) {
-              setCallState("listening");
-            }
+            handleVoiceSpeechStart(playback, interruptionEnabled, setCallState);
             break;
           case "vad_speech_end":
           case "speech_end":
             userSpeaking = false;
             if (!interruptionEnabled || !playback.playing) setCallState("processing");
+            break;
+          case "utterance_resolved":
+            if (!Number.isInteger(msg.utterance_id) || msg.utterance_id < utteranceId) break;
+            if (msg.response_id != null && !playback.accepts(msg.response_id)) break;
+            utteranceId = msg.utterance_id;
+            userSpeaking = false;
+            decisionPending = false;
+            if (["listening", "thinking", "speaking"].includes(msg.state)) setCallState(msg.state);
             break;
         }
       };

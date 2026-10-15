@@ -6,14 +6,14 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
+    "test": "node --test ../tests/frontend/*.test.mjs",
     "lint": "next lint"
   },
   "dependencies": {
     "framer-motion": "^12.38.0",
     "next": "^15.5.27",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0",
-    "three": "^0.184.0"
+    "react-dom": "^19.1.0"
   },
   "devDependencies": {
     "@netlify/plugin-nextjs": "^5.15.11",

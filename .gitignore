@@ -42,6 +42,7 @@ out/
 .streamlit/secrets.toml
 
 # Project-specific files
+logs/
 upload_pdfs.py
 upload_doc.ipynb
 

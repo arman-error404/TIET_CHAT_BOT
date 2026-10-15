@@ -1,7 +1,6 @@
 """Browser protocol 2 adapter for the shared voice session."""
 
 import os
-import socket  # noqa: F401 - Existing tests inject DNS through this shared module.
 
 from sarvamai import AsyncSarvamAI
 

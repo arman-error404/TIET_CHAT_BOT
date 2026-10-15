@@ -42,39 +42,19 @@ def _get_tree_nodes(tree_data):
 # ──────────────────────────────────────────────
 
 @tool
-def list_documents() -> str:
-    """List all available college documents with their names and descriptions.
-    Call this first to see which documents are available for querying.
-
-    Returns:
-        JSON list of documents with name, description, and page count.
-    """
-    docs = []
-    for name, data in _DOCS.items():
-        meta = data.get("metadata", {})
-        docs.append({
-            "name": name,
-            "doc_name": meta.get("name", ""),
-            "description": meta.get("description", ""),
-            "page_count": meta.get("pageNum", 0),
-        })
-    return json.dumps(docs, indent=2)
-
-
-@tool
 def get_document_structure(doc_name: str) -> str:
     """Get the hierarchical tree structure of a document to identify relevant sections.
     Use this to find which sections and pages contain information relevant to the query.
     Look at section titles, summaries, and page_index values.
 
     Args:
-        doc_name: The document name from list_documents() (e.g. 'Brief_Intro', 'Fees_Hostel_Details').
+        doc_name: The document name from the supplied catalog (e.g. 'Brief_Intro', 'Fees_Hostel_Details').
 
     Returns:
         JSON tree structure with section titles, summaries, and page indices.
     """
     if doc_name not in _DOCS:
-        return json.dumps({"error": f"Document '{doc_name}' not found. Use list_documents() first."})
+        return json.dumps({"error": f"Document '{doc_name}' not found. Choose a document from the supplied catalog."})
 
     tree = _DOCS[doc_name].get("tree", {})
     result = tree.get("result", [])
@@ -95,7 +75,7 @@ def get_page_content(doc_name: str, page_index: int) -> str:
         The markdown text content of the page.
     """
     if doc_name not in _DOCS:
-        return json.dumps({"error": f"Document '{doc_name}' not found. Use list_documents() first."})
+        return json.dumps({"error": f"Document '{doc_name}' not found. Choose a document from the supplied catalog."})
 
     pages = _DOCS[doc_name].get("pages", {}).get("result", [])
     for page in pages:

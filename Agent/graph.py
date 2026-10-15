@@ -129,6 +129,7 @@ class Agent:
             )
         self.llm = ChatOpenAI(
             model=model,
+            service_tier="fast" if model == "openai/gpt-6-luna" else None,
             api_key=os.getenv("OPENROUTER_API_KEY", ""),
             base_url="https://openrouter.ai/api/v1",
             temperature=temperature,
@@ -484,6 +485,7 @@ class Agent:
             message, retrieval = self._normal_agent().run(
                 question, conversation, language=config.get("configurable", {}).get("response_language"),
                 voice=self.is_voice, emit=get_stream_writer(),
+                previous_acknowledgment=config.get("configurable", {}).get("previous_lookup_acknowledgment"),
             )
             return {"messages": [message], "retrieval": asdict(retrieval)}
 
@@ -492,6 +494,7 @@ class Agent:
             message, retrieval = await self._normal_agent().arun(
                 question, conversation, language=config.get("configurable", {}).get("response_language"),
                 voice=self.is_voice, emit=get_stream_writer(),
+                previous_acknowledgment=config.get("configurable", {}).get("previous_lookup_acknowledgment"),
             )
             return {"messages": [message], "retrieval": asdict(retrieval)}
 
@@ -669,16 +672,14 @@ class Agent:
         """Release a finished phone conversation without affecting other threads."""
         await self.runnable.checkpointer.adelete_thread(thread_id)
 
+    def conversation_session(self):
+        """Give each Luna voice call independent conversation and lookup ownership."""
+        from .voice_conversation import VoiceConversation
+
+        return VoiceConversation(self._normal_agent())
+
     async def aclose(self):
         for retriever in self.retrievers.values():
             await retriever.client.aclose()
         if self.normal_agent is not None:
             await self.normal_agent.aclose()
-
-    def inspect_graph(self):
-        import tempfile
-        import webbrowser
-
-        with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as image:
-            image.write(self.runnable.get_graph(xray=True).draw_mermaid_png())
-        webbrowser.open(f"file:///{image.name}")
