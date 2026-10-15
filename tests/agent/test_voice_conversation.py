@@ -25,6 +25,57 @@ def turn(action, reply, source_ids=(), lookup_id=None, lookup_ids=()):
     }])
 
 
+class HeldSelectionModel(ScriptedModel):
+    """Delay source arguments after the caller can hear the lookup notice."""
+
+    def __init__(self, sources, *, lookup_id=None, ignore_cancel=False, early_notice=True):
+        super().__init__([])
+        self.sources = sources
+        self.lookup_id = lookup_id
+        self.ignore_cancel = ignore_cancel
+        self.early_notice = early_notice
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+        self.cancelled = asyncio.Event()
+        self.closed = asyncio.Event()
+
+    def bind_tools(self, tools, **options):
+        parent = self
+
+        class Binding:
+            async def astream(self, messages, **kwargs):
+                parent.calls.append((list(messages), options, tools))
+                if len(parent.calls) != 1:
+                    for response in parent.script.pop(0):
+                        await asyncio.sleep(0)
+                        yield response
+                    return
+                try:
+                    parent.started.set()
+                    prefix = '{"action":"lookup","reply":"I will check scholarships."'
+                    yield (AIMessageChunk(content="", tool_call_chunks=[{
+                        "name": "voice_turn", "id": "selection", "index": 0, "args": prefix,
+                    }]) if parent.early_notice else AIMessageChunk(content=""))
+                    try:
+                        await parent.release.wait()
+                    except asyncio.CancelledError:
+                        parent.cancelled.set()
+                        if not parent.ignore_cancel:
+                            raise
+                        await parent.release.wait()
+                    yield AIMessageChunk(content="", tool_call_chunks=[{
+                        "name": None if parent.early_notice else "voice_turn",
+                        "id": None if parent.early_notice else "selection", "index": 0,
+                        "args": ("" if parent.early_notice else prefix)
+                                + ',"source_ids":' + json.dumps(parent.sources)
+                                + ',"lookup_id":' + json.dumps(parent.lookup_id) + '}',
+                    }])
+                finally:
+                    parent.closed.set()
+
+        return Binding()
+
+
 class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.model = ScriptedModel([])
@@ -33,6 +84,8 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
         self.sources = list(self.agent.index.source_ids)
 
     async def asyncTearDown(self):
+        if isinstance(self.model, HeldSelectionModel):
+            self.model.release.set()
         await self.conversation.aclose()
 
     async def collect(self, question):
@@ -172,7 +225,12 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             events = await self.collect("Scholarships?")
             read.assert_not_called()
         self.assertEqual(events[-1]["full_content"], "I couldn't verify those details.")
-        self.assertEqual(self.conversation.lookups, {})
+        job = self.conversation.lookups["1"]
+        self.assertEqual(job.question, "Scholarships?")
+        self.assertEqual(job.evidence, [])
+        self.assertIn("source selection could not be read", job.limitation)
+        schema = self.model.calls[-1][2][0]["function"]["parameters"]
+        self.assertEqual(schema["properties"]["action"]["enum"], ["reply"])
 
     async def test_spoken_lookup_notice_precedes_complete_source_arguments(self):
         first = AIMessageChunk(content="", tool_call_chunks=[{
@@ -191,6 +249,156 @@ class VoiceConversationTests(unittest.IsolatedAsyncioTestCase):
             read.assert_not_called()
             remaining = [event async for event in stream]
         self.assertEqual(remaining[-1]["full_content"], "Answer.")
+
+    async def start_held_selection(self, **options):
+        self.model = HeldSelectionModel(self.sources[:1], **options)
+        self.agent.model = self.model
+        self.addCleanup(self.model.release.set)
+        stream = self.conversation.astream("Which scholarships can I get?", language="pa-IN")
+        self.assertEqual((await anext(stream))["content"], "I will check scholarships.")
+        await stream.aclose()
+        return self.conversation.lookups.get("1")
+
+    async def test_status_preserves_initial_selection_and_original_answer(self):
+        self.conversation._remember("user", "My household income is 170000 rupees.")
+        job = await self.start_held_selection()
+        self.assertFalse(self.model.closed.is_set())
+        self.assertIsNotNone(job)
+        self.assertEqual(job.status, "pending")
+        self.assertEqual(len(self.conversation.tasks), 1)
+        self.script(turn("wait", "I am still checking scholarships.", lookup_id="1"),
+                    turn("reply", "Original scholarship answer."))
+        events = []
+
+        async def status():
+            async for event in self.conversation.astream("How much time?", language="pa-IN"):
+                events.append(event)
+
+        task = asyncio.create_task(status())
+        while not events:
+            await asyncio.sleep(0)
+        state = json.loads(self.model.calls[-1][0][1].content.split("\n", 1)[1])
+        self.assertEqual(state["lookups"][0]["question"], "Which scholarships can I get?")
+        self.assertEqual(state["lookups"][0]["status"], "pending")
+        self.assertFalse(job.task.done())
+        self.model.release.set()
+        with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
+            await asyncio.wait_for(task, 1)
+            read.assert_called_once()
+        self.assertEqual(events[-1]["full_content"], "Original scholarship answer.")
+        self.assertEqual(len(self.model.calls), 3)
+        state = json.loads(self.model.calls[-1][0][1].content.split("\n", 1)[1])
+        self.assertEqual(state["lookup_result"]["question"], "Which scholarships can I get?")
+        self.assertIn("170000", json.dumps(state["conversation"]))
+        self.assertNotIn("How much time?", json.dumps(state["conversation"]))
+
+    async def test_topic_switch_parks_initial_selection_until_return(self):
+        job = await self.start_held_selection()
+        self.assertIsNotNone(job)
+        self.script(turn("reply", "What would you like to know about hostels?"))
+        switched = await self.collect("Let's talk about hostels.")
+        self.assertFalse(self.model.closed.is_set())
+        self.script(turn("reply", "Original scholarship answer."))
+        with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
+            self.model.release.set()
+            await asyncio.wait_for(job.task, 1)
+            self.assertEqual(job.status, "ready")
+            self.assertFalse(any("scholarship answer" in event.get("content", "") for event in switched))
+            self.script(turn("resume", "I have those scholarship details now.", lookup_id="1"))
+            resumed = await self.collect("Back to scholarships.")
+            read.assert_called_once()
+        self.assertEqual(resumed[-1]["full_content"], "Original scholarship answer.")
+        self.assertEqual(len(self.model.calls), 4)
+
+    async def test_cancel_rejects_late_initial_selection_sources_and_speech(self):
+        job = await self.start_held_selection(ignore_cancel=True)
+        self.assertIsNotNone(job)
+        self.script(turn("cancel", "I have stopped checking scholarships.", lookup_id="1"))
+        task = asyncio.create_task(self.collect("Stop checking scholarships."))
+        await asyncio.wait_for(self.model.cancelled.wait(), 1)
+        self.assertEqual(job.status, "cancelled")
+        with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
+            self.model.release.set()
+            events = await asyncio.wait_for(task, 1)
+            read.assert_not_called()
+        self.assertEqual(job.status, "cancelled")
+        self.assertEqual(job.evidence, [])
+        self.assertEqual(job.events, [])
+        self.assertEqual(job.context, [])
+        self.assertEqual(len(self.model.calls), 2)
+        self.assertEqual(events[0]["content"], "I have stopped checking scholarships.")
+        self.assertFalse(any(event["type"] == "token" for event in events))
+
+    async def test_old_initial_selection_cannot_extend_newer_ready_job(self):
+        original = await self.start_held_selection(lookup_id="2")
+        self.assertIsNotNone(original)
+        self.script(turn("lookup", "I will check hostel details.", self.sources[1:2]),
+                    turn("reply", "Verified hostel answer."))
+        with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
+            await self.collect("Hostels?")
+            newer = self.conversation.lookups["2"]
+            retained = list(newer.events)
+            task = newer.task
+            self.model.release.set()
+            await asyncio.wait_for(original.task, 1)
+            read.assert_called_once()
+        self.assertEqual(newer.question, "Hostels?")
+        self.assertEqual(newer.status, "ready")
+        self.assertEqual(newer.events, retained)
+        self.assertIs(newer.task, task)
+        self.assertEqual(newer.batches, 1)
+        self.assertEqual(original.status, "failed")
+
+    async def test_initial_selection_reserves_capacity_before_sources_complete(self):
+        job = await self.start_held_selection()
+        self.assertIsNotNone(job)
+        selection = VoiceTurn(action="lookup", reply="I will check.", source_ids=self.sources[:1], lookup_id=None)
+
+        async def hold(job, sources):
+            await asyncio.Event().wait()
+
+        with patch.object(self.conversation, "_finish_lookup", side_effect=hold):
+            for index in range(3):
+                self.conversation._start_lookup(f"Prior question {index}", selection, "pa-IN")
+            self.script(turn("lookup", "I will check another question.", self.sources[:1]))
+            events = await self.collect("Fifth question?")
+        self.assertEqual(len(self.conversation.tasks), 4)
+        self.assertEqual(len(self.conversation.lookups), 4)
+        self.assertFalse(any(event["type"] == "lookup_reply" for event in events))
+        schema = self.model.calls[-1][2][0]["function"]["parameters"]
+        self.assertNotIn("lookup", schema["properties"]["action"]["enum"])
+        self.assertEqual(len(self.model.calls), 2)
+
+    async def test_obsolete_routing_before_notice_cannot_change_newer_lookup(self):
+        self.model = HeldSelectionModel(self.sources[:1], lookup_id="1", early_notice=False)
+        self.agent.model = self.model
+        self.addCleanup(self.model.release.set)
+        original = asyncio.create_task(self.collect("Scholarships?"))
+        await asyncio.wait_for(self.model.started.wait(), 1)
+        self.script(turn("lookup", "I will check hostels.", self.sources[1:2]),
+                    turn("reply", "Verified hostel answer."))
+        with patch.object(self.agent.index, "read", wraps=self.agent.index.read) as read:
+            await self.collect("Hostels?")
+            newer = self.conversation.lookups["1"]
+            retained = list(newer.events)
+            self.model.release.set()
+            self.assertEqual(await asyncio.wait_for(original, 1), [])
+            read.assert_called_once()
+        self.assertEqual(newer.question, "Hostels?")
+        self.assertEqual(newer.status, "ready")
+        self.assertEqual(newer.events, retained)
+        self.assertEqual(newer.batches, 1)
+        self.assertEqual(len(self.conversation.lookups), 1)
+        self.assertEqual(len(self.model.calls), 3)
+
+    async def test_shutdown_closes_initial_selection_and_clears_its_job(self):
+        job = await self.start_held_selection()
+        self.assertIsNotNone(job)
+        await self.conversation.aclose()
+        self.assertTrue(self.model.closed.is_set())
+        self.assertTrue(job.task.done())
+        self.assertEqual(self.conversation.lookups, {})
+        self.assertEqual(self.conversation.tasks, set())
 
     async def test_final_answer_streams_before_complete_arguments(self):
         first = AIMessageChunk(content="", tool_call_chunks=[{

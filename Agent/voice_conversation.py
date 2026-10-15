@@ -85,6 +85,16 @@ class Lookup:
     error: str = ""
 
 
+@dataclass
+class RoutingTurn:
+    task: asyncio.Task | None = None
+    lookup: Lookup | None = None
+    selection: VoiceTurn | None = None
+    events: list = field(default_factory=list)
+    changed: asyncio.Event = field(default_factory=asyncio.Event)
+    error: Exception | None = None
+
+
 class VoiceConversation:
     """One main model, bounded background reads, and call-local cached evidence."""
 
@@ -93,6 +103,7 @@ class VoiceConversation:
         self.history = []
         self.lookups = {}
         self.tasks = set()
+        self.routing_tasks = set()
         self.counter = 0
         self.turn = 0
         self.closed = False
@@ -248,6 +259,82 @@ class VoiceConversation:
         job.task.add_done_callback(self.tasks.discard)
         job.task.add_done_callback(lambda _: job.changed.set())
 
+    def _reserve_selection(self, routing, question, language, context):
+        """Give the original question an ID and slot before its notice is spoken."""
+        if not self._has_capacity():
+            raise LookupCapacityError("Too many active document jobs")
+        finished = None
+        if len(self.lookups) >= 4:
+            finished = next((key for key, job in self.lookups.items()
+                             if job.task is None or job.task.done()), None)
+            if finished is None:
+                raise LookupCapacityError("Too many pending document lookups")
+        job = Lookup(str(self.counter + 1), question, task=routing.task, language=language,
+                     context=[dict(item) for item in context])
+        if finished is not None:
+            del self.lookups[finished]
+        self.counter += 1
+        self.lookups[job.lookup_id] = job
+        routing.lookup = job
+        self.tasks.add(job.task)
+        job.task.add_done_callback(self.tasks.discard)
+        job.task.add_done_callback(lambda _: job.changed.set())
+        return job
+
+    async def _route(self, routing, question, language, context, turn, deadline):
+        """A routing stream stays in one task when lookup intent becomes call-owned."""
+        try:
+            retained = 0
+            async with asyncio.timeout_at(deadline):
+                async with aclosing(self._request(question, language)) as stream:
+                    async for event in stream:
+                        job = routing.lookup
+                        if self.closed or job and job.status == "cancelled":
+                            return
+                        if job is None and turn != self.turn:
+                            return
+                        if event["type"] == "_turn":
+                            routing.selection = event["turn"]
+                        else:
+                            if event["type"] == "lookup_reply" and event["action"] == "lookup":
+                                self._reserve_selection(routing, question, language, context)
+                            retained += len(event.get("content", ""))
+                            if retained > 6400 or len(routing.events) >= 8192:
+                                raise ValueError("Routing reply exceeds its retention limit")
+                            routing.events.append(event)
+                            routing.changed.set()
+                job = routing.lookup
+                if job is None:
+                    return
+                selection = routing.selection
+                # A parked source selection can only finish its reserved question.
+                # It cannot manage a newer lookup whose ID arrived in a late tail.
+                if selection.action != "lookup" or selection.lookup_id is not None:
+                    raise ValueError("Initial selection must finish its own new lookup")
+                try:
+                    self._validate_sources(job, selection.source_ids)
+                except ValueError:
+                    job.limitation = "The source selection could not be read; do not infer missing facts."
+                    job.status = "failed"
+                    await self._finish_lookup(job, None)
+                else:
+                    job.batches = 1
+                    await self._finish_lookup(job, selection.source_ids)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - Preserve provider failures for the current subscriber.
+            job = routing.lookup
+            if job is None:
+                routing.error = exc
+            elif not self.closed and job.status != "cancelled":
+                job.status = "failed"
+                job.error = "Document source selection failed"
+                job.limitation = "The source selection could not be completed; do not infer missing facts."
+        finally:
+            routing.changed.set()
+            if routing.lookup is not None:
+                routing.lookup.changed.set()
+
     async def _finish_lookup(self, job, source_ids):
         """Keep both retrieval and answer generation independent of TTS ownership."""
         try:
@@ -379,26 +466,47 @@ class VoiceConversation:
         context = [dict(item) for item in self.history]
         with trace("voice_conversation", inputs={"question": question, "language": language},
                    metadata={"thread_id": self.thread_id}, tags=["voice", "llm_batch"]):
-            async with asyncio.timeout(self.agent.max_seconds):
-                text, selection = "", None
+            deadline = asyncio.get_running_loop().time() + self.agent.max_seconds
+            async with asyncio.timeout_at(deadline):
+                text, selection, job, cursor = "", None, None, 0
+                routing = RoutingTurn()
+                routing.task = asyncio.create_task(self._route(routing, question, language, context, turn, deadline))
+                self.routing_tasks.add(routing.task)
+                routing.task.add_done_callback(self.routing_tasks.discard)
                 try:
-                    async with aclosing(self._request(question, language)) as stream:
-                        async for event in stream:
+                    while turn == self.turn and not self.closed:
+                        routing.changed.clear()
+                        while cursor < len(routing.events):
                             if turn != self.turn or self.closed:
                                 return
-                            if event["type"] == "_turn":
-                                selection = event["turn"]
-                            else:
-                                text += event.get("content", "")
-                                yield event
+                            event = routing.events[cursor]
+                            cursor += 1
+                            text += event.get("content", "")
+                            yield event
+                        if routing.lookup is not None:
+                            job = routing.lookup
+                            break
+                        if routing.task.done():
+                            if routing.error is not None:
+                                raise routing.error
+                            selection = routing.selection
+                            break
+                        await routing.changed.wait()
                 finally:
+                    if routing.lookup is None:
+                        routing.task.cancel()
+                        await asyncio.gather(routing.task, return_exceptions=True)
                     if text and not self.closed:
                         self._remember("assistant", text)
-                if selection.action == "reply":
+                if turn != self.turn or self.closed:
+                    return
+                if job is None and selection.action == "reply":
                     yield {"type": "done", "full_content": text}
                     return
                 try:
-                    if selection.action == "lookup":
+                    if job is not None:
+                        pass  # The source-selection task already owns this lookup.
+                    elif selection.action == "lookup":
                         try:
                             job = self._start_lookup(question, selection, language, context)
                         except LookupCapacityError:
@@ -443,7 +551,7 @@ class VoiceConversation:
     async def aclose(self):
         self.closed = True
         self.turn += 1
-        tasks = list(self.tasks)
+        tasks = list(self.tasks | self.routing_tasks)
         for job in self.lookups.values():
             job.status = "cancelled"
             job.changed.set()
@@ -457,5 +565,6 @@ class VoiceConversation:
             job.omitted.clear()
             job.context.clear()
         self.tasks.clear()
+        self.routing_tasks.clear()
         self.lookups.clear()
         self.history.clear()
