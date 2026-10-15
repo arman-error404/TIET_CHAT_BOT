@@ -24,6 +24,7 @@ For a voice question, Luna returns one structured action:
 ```
 
 The reply is spoken immediately, while a background job reads the selected sources and uses the same model to prepare the answer.
+The first spoken lookup notice reserves a call-owned job while source selection is still streaming.
 The current spoken turn subscribes to that answer stream.
 The model runs when a message or result needs processing; it is not continuously thinking between turns.
 
@@ -48,7 +49,7 @@ One additional source batch makes it three calls.
 Local source reads do not call another model.
 
 A status question adds one main-model call while the existing read and answer generation continue.
-It does not restart either operation or use a separate pending-lookup classifier.
+It preserves source selection, reads, and answer generation without a separate pending-lookup classifier.
 Background work makes conversation possible during a wait; it does not eliminate generation or speech-provider latency.
 
 If the caller switches from scholarships to hostels, scholarship work continues silently while Scout discusses hostels.
@@ -94,8 +95,11 @@ Other providers retain their existing contextual pending-status handling.
 
 Optional speculative pause retains audio for a possible resume.
 Response and utterance IDs reject stale audio, decoding callbacks, and playback feedback after cancellation.
+Recognition also tracks the provider's utterance IDs, retaining delayed transcripts until the current speaker has finished.
+Accepted response handoffs and speech cleanup survive later speech detection; a newer accepted question can replace them.
 Browser voice uses protocol 2, PCM16 input at 16 kHz, and mono WAV output at 22,050 Hz.
 Speech detection alone does not discard browser playback; permanent cancellation follows the server's response cancellation event.
+Empty recognition restores the current listening, thinking, or speaking state, and status exchanges preserve transcript order.
 Microphone uploads are capped at 64 KiB of pending data; a stalled connection ends with a reconnect message instead of replaying old speech.
 TTS connection and configuration each have a 15-second deadline.
 Twilio uses raw mono mu-law at 8 kHz and preserves its marked-segment pacing and clear-on-cancel behavior.

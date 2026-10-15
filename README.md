@@ -76,9 +76,9 @@ Run from the project root:
 
 ```bash
 LANGSMITH_TRACING=false uv run python -m unittest discover -s tests -t .
-node --test tests/frontend/voicePlayback.test.mjs
+node --test tests/frontend/*.test.mjs
 ```
 
-From `frontend/`, `npm test` runs the playback suite and `npm run build` verifies the production build.
+From `frontend/`, `npm test` runs the voice playback, input, and call overlay regressions; `npm run build` verifies the production build.
 Python tests mock providers and use generated documents.
 Live model checks, real microphone playback, and actual phone calls are separate evidence; see [verification boundaries](ARCHITECTURE.md#verification-boundaries).
