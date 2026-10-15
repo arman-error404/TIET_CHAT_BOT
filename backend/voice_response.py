@@ -69,7 +69,8 @@ class VoiceResponse:
         self.lookup_pending = False
         self.playable.set()
         if self.task and not self.task.done():
-            self.task.cancel()
+            if not self.task.cancelling():
+                self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
         while not self.text_queue.empty():
             self.text_queue.get_nowait()

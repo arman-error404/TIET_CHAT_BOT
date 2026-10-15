@@ -14,6 +14,9 @@ from sarvamai.types.event_response import EventResponse
 from sarvamai.types.event_response_data import EventResponseData
 from sarvamai.types.realtime_end import RealtimeEnd
 from sarvamai.types.realtime_error import RealtimeError
+from sarvamai.types.realtime_transcript_final import RealtimeTranscriptFinal
+from sarvamai.types.realtime_vad_speech_end import RealtimeVadSpeechEnd
+from sarvamai.types.realtime_vad_speech_start import RealtimeVadSpeechStart
 
 from backend import voice_pipeline as voice_pipeline_module
 from backend.voice_activity import CHECK_INS, VoiceActivity
@@ -1163,6 +1166,231 @@ class VoiceInterruptionPipelineTests(unittest.IsolatedAsyncioTestCase):
         await self.stt.event("RealtimeTranscriptFinal", "")
         await self.browser.event("playback_resume", 1)
         self.classifier.classify.assert_not_awaited()
+
+    async def test_accepted_turn_survives_new_empty_speech_during_provider_cleanup(self):
+        activity = VoiceActivity()
+        closing, release = asyncio.Event(), asyncio.Event()
+        self.agent = PendingLookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("take_turn", None, 1)
+        original_exit = TrackingConnection.__aexit__
+
+        async def delayed_exit(connection, *args):
+            if connection is first:
+                closing.set()
+                await release.wait()
+            await original_exit(connection, *args)
+
+        with patch.object(voice_pipeline_module, "VoiceActivity", return_value=activity):
+            await self.start(initial=False)
+            await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+            await self.browser.wait_for(lambda: bool(self.browser.sent_audio))
+            first = self.client.text_to_speech_streaming.connections[0]
+            with patch.object(TrackingConnection, "__aexit__", delayed_exit):
+                try:
+                    await self.utterance("Actually what are the admissions dates?")
+                    await asyncio.wait_for(closing.wait(), 1)
+                    await self.stt.events.put(RealtimeVadSpeechStart(utterance_idx=2))
+                    await self.stt.events.put(RealtimeVadSpeechStart(utterance_idx=2))
+                    await self.browser.event("vad_speech_start", count=2)
+                    release.set()
+                    await self.browser.event("response_started", 2)
+                    self.assertTrue(first.closed)
+                    self.assertTrue(activity.user_speaking)
+                    self.assertEqual(len(self.browser.sent_audio), 1)
+                    await self.stt.events.put(RealtimeVadSpeechEnd(utterance_idx=2, duration_s=0.1))
+                    await self.stt.events.put(RealtimeTranscriptFinal(utterance_idx=2, text="", language="en-IN"))
+                    await self.browser.event("tts_done", 2)
+                    await self.browser.command("playback_done", response_id=2)
+                    await self.browser_barrier()
+                    self.assertEqual([item[0] for item in self.agent.calls],
+                                     ["Hostel fees?", "Actually what are the admissions dates?"])
+                    self.assertEqual(len([item for item in self.browser.sent_json
+                                          if item["type"] == "vad_speech_start"]), 2)
+                    self.assertTrue(activity.idle)
+                finally:
+                    release.set()
+
+    async def test_indexed_late_final_preserves_current_speech_and_original_owner(self):
+        activity = VoiceActivity()
+        self.classifier.classify.return_value = InterruptionDecision("take_turn", None, 1)
+        with patch.object(voice_pipeline_module, "VoiceActivity", return_value=activity):
+            await self.start()
+            await self.stt.events.put(RealtimeVadSpeechStart(utterance_idx=1))
+            await self.browser.event("playback_pause", 1)
+            await self.stt.events.put(RealtimeVadSpeechEnd(utterance_idx=1, duration_s=0.2))
+            await self.stt.events.put(RealtimeVadSpeechStart(utterance_idx=2))
+            await self.browser.event("vad_speech_start", count=2)
+            original_uid = next(item["utterance_id"] for item in self.browser.sent_json
+                                if item["type"] == "vad_speech_start")
+            await self.stt.events.put(RealtimeTranscriptFinal(
+                utterance_idx=1, text="Wait, I need the fees for ECE", language="en-IN",
+            ))
+            await self.stt.events.put(RealtimeVadSpeechEnd(utterance_idx=1, duration_s=0.2))
+            await self.stt.event("RealtimeTranscriptPartial", "still speaking")
+            await self.browser.event("partial_transcript")
+            self.assertTrue(activity.user_speaking)
+            self.classifier.classify.assert_not_awaited()
+            self.assertEqual(len(self.agent.calls), 1)
+            await self.stt.events.put(RealtimeVadSpeechEnd(utterance_idx=2, duration_s=0.2))
+            await self.stt.events.put(RealtimeTranscriptFinal(utterance_idx=2, text="", language="en-IN"))
+            await self.browser.event("tts_done", 2)
+            self.assertEqual(self.classifier.classify.await_args.kwargs["utterance_id"], original_uid)
+            self.assertEqual(self.agent.calls[-1][0], "Wait, I need the fees for ECE")
+
+    async def test_indexed_fragments_keep_speech_order_and_ignore_stale_duplicates(self):
+        self.classifier.classify.return_value = InterruptionDecision("take_turn", None, 1)
+        await self.start()
+        for index in (1, 2):
+            await self.stt.events.put(RealtimeVadSpeechStart(utterance_idx=index))
+            await self.stt.events.put(RealtimeVadSpeechEnd(utterance_idx=index, duration_s=0.1))
+        await self.stt.events.put(RealtimeTranscriptFinal(utterance_idx=2, text="for ECE?", language="en-IN"))
+        await self.stt.event("RealtimeTranscriptPartial", "waiting for earlier final")
+        await self.browser.event("partial_transcript")
+        self.classifier.classify.assert_not_awaited()
+        await self.stt.events.put(RealtimeTranscriptFinal(utterance_idx=1, text="What are the fees", language="en-IN"))
+        await self.browser.event("tts_done", 2)
+        self.assertEqual(self.agent.calls[-1][0], "What are the fees for ECE?")
+        baseline = len(self.browser.sent_json)
+        await self.stt.events.put(RealtimeVadSpeechStart(utterance_idx=1))
+        await self.stt.events.put(RealtimeVadSpeechEnd(utterance_idx=1, duration_s=0.1))
+        await self.stt.events.put(RealtimeTranscriptFinal(utterance_idx=1, text="stale duplicate", language="en-IN"))
+        await self.stt.event("RealtimeTranscriptPartial", "barrier")
+        await self.browser.event("partial_transcript", count=2)
+        self.assertEqual([item["type"] for item in self.browser.sent_json[baseline:]], ["partial_transcript"])
+        self.assertEqual(self.classifier.classify.await_count, 1)
+
+    async def test_empty_utterance_resolution_reports_authoritative_response_state(self):
+        activity = VoiceActivity()
+        with patch.object(voice_pipeline_module, "VoiceActivity", return_value=activity):
+            await self.start(initial=False)
+            await self.stt.event("RealtimeVadSpeechStart")
+            await self.stt.event("RealtimeVadSpeechEnd")
+            await self.stt.event("RealtimeTranscriptFinal", "")
+            await self.browser.event("utterance_resolved")
+            resolved = [item for item in self.browser.sent_json if item["type"] == "utterance_resolved"]
+            self.assertEqual(resolved[-1], {
+                "type": "utterance_resolved", "utterance_id": 1, "response_id": None, "state": "listening",
+            })
+            await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+            await self.browser.event("tts_done", 1)
+            await self.stt.event("RealtimeVadSpeechStart")
+            await self.browser.event("playback_pause", 1)
+            await self.stt.event("RealtimeVadSpeechEnd")
+            await self.browser.event("utterance_resolved", count=2)
+            resolved = [item for item in self.browser.sent_json if item["type"] == "utterance_resolved"]
+            self.assertEqual(resolved[-1]["state"], "speaking")
+            self.assertEqual(resolved[-1]["response_id"], 1)
+
+    async def test_late_indexed_fragment_replaces_pending_snapshot_after_timeout(self):
+        requested, release = asyncio.Event(), asyncio.Event()
+
+        async def classify(text, *_args, **_kwargs):
+            if text == "for ECE?":
+                requested.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await release.wait()
+                    return InterruptionDecision("acknowledgment", None, 1)
+            return InterruptionDecision("take_turn", None, 1)
+
+        self.classifier.classify.side_effect = classify
+        await self.start()
+        for index in (1, 2):
+            await self.stt.events.put(RealtimeVadSpeechStart(utterance_idx=index))
+            await self.stt.events.put(RealtimeVadSpeechEnd(utterance_idx=index, duration_s=0.1))
+        await self.stt.events.put(RealtimeTranscriptFinal(utterance_idx=2, text="for ECE?", language="en-IN"))
+        await asyncio.wait_for(requested.wait(), 1)
+        await self.stt.events.put(RealtimeTranscriptFinal(utterance_idx=1, text="What are the fees", language="en-IN"))
+        await self.browser.event("tts_done", 2)
+        release.set()
+        await self.browser_barrier()
+        self.assertEqual(self.agent.calls[-1][0], "What are the fees for ECE?")
+        self.assertFalse(any(item["type"] == "acknowledgment" for item in self.browser.sent_json))
+
+    async def test_cancel_cleanup_survives_new_vad_and_resolves_without_response_owner(self):
+        activity = VoiceActivity()
+        closing, release = asyncio.Event(), asyncio.Event()
+        self.agent = PendingLookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("cancel", None, 1)
+        original_exit = TrackingConnection.__aexit__
+
+        async def delayed_exit(connection, *args):
+            if connection is first:
+                closing.set()
+                await release.wait()
+            await original_exit(connection, *args)
+
+        with patch.object(voice_pipeline_module, "VoiceActivity", return_value=activity):
+            await self.start(initial=False)
+            await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+            await self.browser.wait_for(lambda: bool(self.browser.sent_audio))
+            first = self.client.text_to_speech_streaming.connections[0]
+            with patch.object(TrackingConnection, "__aexit__", delayed_exit):
+                try:
+                    await self.utterance("Cancel that question")
+                    await asyncio.wait_for(closing.wait(), 1)
+                    await self.stt.event("RealtimeVadSpeechStart")
+                    await self.browser.event("vad_speech_start", count=2)
+                    await self.stt.event("RealtimeVadSpeechEnd")
+                    await self.stt.event("RealtimeTranscriptFinal", "")
+                    await self.browser.event("utterance_resolved")
+                    resolved = [item for item in self.browser.sent_json if item["type"] == "utterance_resolved"][-1]
+                    self.assertEqual(resolved["response_id"], None)
+                    self.assertEqual(resolved["state"], "listening")
+                    self.assertTrue(activity.idle)
+                    release.set()
+                    await self.browser.command("end_call")
+                    await asyncio.wait_for(self.task, 1)
+                    self.assertTrue(first.closed)
+                finally:
+                    release.set()
+
+    async def test_empty_lookup_utterance_resolution_remains_thinking(self):
+        self.agent = PendingLookupAgent()
+        await self.start(initial=False)
+        await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+        await self.browser.wait_for(lambda: bool(self.browser.sent_audio))
+        await self.stt.event("RealtimeVadSpeechStart")
+        await self.stt.event("RealtimeVadSpeechEnd")
+        await self.stt.event("RealtimeTranscriptFinal", "")
+        await self.browser.event("utterance_resolved")
+        resolved = [item for item in self.browser.sent_json if item["type"] == "utterance_resolved"][-1]
+        self.assertEqual(resolved["state"], "thinking")
+        self.assertEqual(resolved["response_id"], 1)
+        self.assertFalse(self.agent.cancelled.is_set())
+        self.classifier.classify.assert_not_awaited()
+
+    async def test_new_question_supersedes_committed_turn_while_previous_cleanup_finishes(self):
+        closing, release = asyncio.Event(), asyncio.Event()
+        self.agent = PendingLookupAgent()
+        self.classifier.classify.return_value = InterruptionDecision("take_turn", None, 1)
+        original_exit = TrackingConnection.__aexit__
+
+        async def delayed_exit(connection, *args):
+            if connection is first:
+                closing.set()
+                await release.wait()
+            await original_exit(connection, *args)
+
+        await self.start(initial=False)
+        await self.stt.event("RealtimeTranscriptFinal", "Hostel fees?")
+        await self.browser.wait_for(lambda: bool(self.browser.sent_audio))
+        first = self.client.text_to_speech_streaming.connections[0]
+        with patch.object(TrackingConnection, "__aexit__", delayed_exit):
+            try:
+                await self.utterance("Actually what are the admissions dates?")
+                await asyncio.wait_for(closing.wait(), 1)
+                await self.utterance("Just tell me about merit scholarships instead")
+                await self.browser.event("vad_speech_end", count=2)
+                release.set()
+                await self.browser.event("tts_done", 2)
+                self.assertTrue(first.closed)
+                self.assertEqual(self.agent.calls[-1][0], "Just tell me about merit scholarships instead")
+                self.assertEqual([item["text"] for item in self.browser.sent_json if item["type"] == "transcript"],
+                                 ["Hostel fees?", "Just tell me about merit scholarships instead"])
+            finally:
+                release.set()
 
     async def test_pending_classifier_never_blocks_new_stt_and_merges_fragments(self):
         first_requested = asyncio.Event()
