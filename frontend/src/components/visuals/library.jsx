@@ -12,12 +12,24 @@ import DataTable from "./DataTable.jsx";
 import PieChart from "./PieChart.jsx";
 import BarChart from "./BarChart.jsx";
 
+// The OpenUI parser records maxItems in the JSON schema but does NOT enforce it
+// (verified: 9 table rows still parse). So we validate here with Zod: if the
+// props break the caps, render NOTHING (the chat falls back to plain text)
+// instead of silently dropping rows and showing incomplete data as complete.
+// The renderers' own .slice() stays as a last-resort backstop.
+function build(schema, View) {
+  return defineComponent({
+    ...schema,
+    component: ({ props }) => (schema.props.safeParse(props).success ? <View {...props} /> : null),
+  });
+}
+
 // defineComponent hands the renderer ONE object; parsed props are at `props`.
 const components = [
-  defineComponent({ ...feeCardSchema, component: ({ props }) => <FeeCard {...props} /> }),
-  defineComponent({ ...dataTableSchema, component: ({ props }) => <DataTable {...props} /> }),
-  defineComponent({ ...pieChartSchema, component: ({ props }) => <PieChart {...props} /> }),
-  defineComponent({ ...barChartSchema, component: ({ props }) => <BarChart {...props} /> }),
+  build(feeCardSchema, FeeCard),
+  build(dataTableSchema, DataTable),
+  build(pieChartSchema, PieChart),
+  build(barChartSchema, BarChart),
 ];
 
 // `root` is the component the model's `root = ...` line may call. Any of the

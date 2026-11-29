@@ -2,8 +2,9 @@
 // PURE definitions (no React, no CSS): component names, descriptions and Zod
 // schemas for the four chat visuals. Both library.jsx (browser renderers) and
 // the prompt export script read this, so the model-facing contract lives in
-// exactly one place. Caps are enforced in the renderers (slice/trim), and
-// stated in the descriptions so the model respects them.
+// exactly one place. Caps are VALIDATED by the Zod schemas (.max), so an
+// over-long array fails to parse instead of being silently cut; the renderers
+// still slice as a last-resort backstop. Caps are also stated in the descriptions.
 import { z } from "zod/v4";
 
 // Max items the model may send; renderers also slice to these as a safety net.
@@ -31,8 +32,8 @@ export const dataTableSchema = {
     `Use for comparisons across several items (programmes, fee heads, years). At most ${MAX_COLUMNS} columns and ${MAX_ROWS} rows; every row has one string per column. Copy cell text from the source.`,
   props: z.object({
     title: z.string().optional().describe("Optional table heading"),
-    columns: z.array(z.string()).describe(`Column headers, at most ${MAX_COLUMNS}`),
-    rows: z.array(z.array(z.string())).describe(`Rows of cell strings, at most ${MAX_ROWS}`),
+    columns: z.array(z.string()).max(MAX_COLUMNS).describe(`Column headers, at most ${MAX_COLUMNS}`),
+    rows: z.array(z.array(z.string())).max(MAX_ROWS).describe(`Rows of cell strings, at most ${MAX_ROWS}`),
   }),
 };
 
@@ -45,6 +46,7 @@ export const pieChartSchema = {
     title: z.string().describe("What the whole represents"),
     slices: z
       .array(z.object({ label: z.string(), value: z.number() }))
+      .max(MAX_SLICES)
       .describe(`Slices as {label, value}, at most ${MAX_SLICES}`),
   }),
 };
@@ -58,6 +60,7 @@ export const barChartSchema = {
     title: z.string().describe("What is being compared"),
     bars: z
       .array(z.object({ label: z.string(), value: z.number() }))
+      .max(MAX_BARS)
       .describe(`Bars as {label, value}, at most ${MAX_BARS}`),
   }),
 };

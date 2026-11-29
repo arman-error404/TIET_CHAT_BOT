@@ -6,8 +6,6 @@ Visual component syntax for the optional visual after the ---visual--- line.
 1. Each statement is on its own line: `identifier = Expression`
 2. `root` is the entry point  -  every program must define `root = <ComponentName>(...)`
 3. Expressions are: strings ("..."), numbers, booleans (true/false), null, arrays ([...]), objects ({...}), or component calls TypeName(arg1, arg2, ...)
-4. Use references for readability: define `name = ...` on one line, then use `name` later
-5. EVERY variable (except root) MUST be referenced by at least one other variable. Unreferenced variables are silently dropped and will NOT render. Always include defined variables in their parent's children/items array.
 6. Arguments are POSITIONAL (order matters, not names). Write `SomeComp([children], "row", "l")` NOT `SomeComp([children], direction: "row", gap: "l")`  -  colon syntax is NOT supported and silently breaks
 7. Optional arguments can be omitted from the end
 - Strings use double quotes with backslash escaping
@@ -32,7 +30,7 @@ During streaming, the output is re-parsed on every chunk. Undefined references a
 2. Component definitions  -  fill in as they stream
 3. Data values  -  leaf content last
 
-Always write the root = <ComponentName>(...) statement first so the UI shell appears immediately, even before child data has streamed in.
+Always write the root = <ComponentName>(...) statement first in the visual so the UI shell appears immediately, even before child data has streamed in.
 
 ## Examples
 
@@ -45,13 +43,13 @@ root = PieChart("Fee split", [{label: "Tuition", value: 80}, {label: "Hostel", v
 root = BarChart("Fee by programme", [{label: "BTech", value: 226800}, {label: "MTech", value: 90000}])
 
 ## Important Rules
-
-## Final Verification
-Before finishing, walk your output and verify:
-1. root = <ComponentName>(...) is the FIRST line (for optimal streaming).
-2. Every referenced name is defined. Every defined name (other than root) is reachable from root.
-
-- Write exactly ONE statement starting with root = and call exactly one component.
+- A visual is optional; most answers need none. Use one only when it clearly helps, and never more than one.
+- Write exactly ONE statement starting with root = and call exactly one component. Do not define other variables.
 - Copy numbers and money text exactly from the source evidence, never calculate or reformat them.
 - Use at most 6 slices or bars, 8 table rows and 5 table columns.
 - If no visual helps, write nothing after the ---visual--- line.
+
+## Final Verification
+Before finishing, walk your output and verify:
+1. root = <ComponentName>(...) is the first line of the visual.
+2. Every referenced name is defined. Every defined name (other than root) is reachable from root.
