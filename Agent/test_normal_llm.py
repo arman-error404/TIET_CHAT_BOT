@@ -99,6 +99,25 @@ class NormalLLMTests(unittest.TestCase):
         agent.run("College facts?", [], emit=events.append)
         self.assertEqual([event["content"] for event in events if event["type"] == "token"], ["Grounded reply."])
 
+    def first_system_prompt(self, voice):
+        """Run one greeting turn and return the text of the first SystemMessage sent to the model."""
+        agent, model = self.agent([[spoken_reply("Hello, I'm Scout.")]])
+        agent.run("Hello", [], voice=voice)
+        return model.calls[0][0][0].content
+
+    def test_chat_uses_chat_prompt_with_visual_rules(self):
+        # Chat (voice=False) must get the chat-only prompt containing the visual delimiter.
+        prompt = self.first_system_prompt(voice=False)
+        self.assertIn("---visual---", prompt)
+        self.assertNotIn("2-4 sentences", prompt)
+        self.assertNotIn("voice call", prompt)
+
+    def test_voice_keeps_original_prompt_without_visual_rules(self):
+        # Voice (voice=True) must keep the original prompt and voice style line, with no visual rules.
+        prompt = self.first_system_prompt(voice=True)
+        self.assertIn("voice call", prompt)
+        self.assertNotIn("---visual---", prompt)
+
     def test_incomplete_reply_arguments_do_not_finish_as_a_successful_answer(self):
         agent, _model = self.agent([[reply_chunk('{"text":"Unfinished.', first=True)]])
         with self.assertRaises(json.JSONDecodeError):
