@@ -1247,3 +1247,22 @@ html, body {
 .visual-bar-label { display: flex; justify-content: space-between; gap: 8px; font-size: 0.85rem; }
 .visual-bar-svg { display: block; width: 100%; height: 10px; }
 .visual-track { fill: var(--border-light); }
+
+/* ---- Chat visuals (fee card / table / charts) inside a message bubble ---- */
+/* Wrapper: sits under the text, never wider than the bubble. */
+.chat-visual {
+  margin-top: 10px;
+  max-width: 100%;
+  min-width: 0;
+  overflow-x: auto; /* wide tables scroll inside the bubble, not the page */
+  -webkit-overflow-scrolling: touch;
+}
+/* Text inside visuals may wrap anywhere so long words never widen the bubble. */
+.chat-visual * {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Keep a table's cells readable; the wrapper above provides the scrolling. */
+.chat-visual table {
+  max-width: none;
+}
