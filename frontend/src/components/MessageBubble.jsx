@@ -2,6 +2,8 @@
 
 import { motion } from "framer-motion";
 import OptionPills from "./OptionPills";
+import VisualBlock from "./visuals/VisualBlock";
+import { splitReply } from "../lib/splitReply.mjs";
 
 /**
  * Parse [OPTIONS]...[/OPTIONS] blocks from agent text.
@@ -30,10 +32,18 @@ export default function MessageBubble({ message, isLast, onOptionClick }) {
   const isUser = message.role === "user";
   const isAssistant = message.role === "assistant";
 
-  // Parse options from assistant messages
-  const { cleanText, options } = isAssistant
+  // Step 1: strip any [OPTIONS] block from the FULL content first, so option
+  // syntax can never end up inside the visual source.
+  const { cleanText: noOptions, options } = isAssistant
     ? parseOptions(message.content)
     : { cleanText: message.content, options: [] };
+
+  // Step 2: split the cleaned reply into the chat text and the optional
+  // OpenUI visual (the part after the `---visual---` line). User messages
+  // are never split.
+  const { text: cleanText, visual } = isAssistant
+    ? splitReply(noOptions)
+    : { text: noOptions, visual: null };
 
   return (
     <motion.div
@@ -63,6 +73,9 @@ export default function MessageBubble({ message, isLast, onOptionClick }) {
             }}
           />
         )}
+
+        {/* Visual (card/table/chart) sits under the text; renders nothing on any failure */}
+        {visual && <VisualBlock source={visual} isStreaming={!!message.isStreaming} />}
 
         {/* Typing cursor while streaming */}
         {message.isStreaming && <span className="typing-cursor" />}
