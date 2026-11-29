@@ -46,11 +46,11 @@ out = swap(out, "4. Use references for readability: define `name = ...` on one l
 out = swap(out, "5. EVERY variable (except root) MUST be referenced by at least one other variable. Unreferenced variables are silently dropped and will NOT render. Always include defined variables in their parent's children/items array.\n", "");
 // 4. Replace the generic "Important Rules" bullet with our own rules, under that heading.
 const projectRules = [
-  "A visual is optional; most answers need none. Use one only when it clearly helps, and never more than one.",
+  "Add one visual to most factual answers that contain numbers, dates, or a list; skip it for greetings, thanks, refusals, and clarifications. Never more than one.",
   "Write exactly ONE statement starting with root = and call exactly one component. Do not define other variables.",
   "Copy numbers and money text exactly from the source evidence, never calculate or reformat them.",
   "Use at most 6 slices or bars, 8 table rows and 5 table columns.",
-  "If no visual helps, write nothing after the ---visual--- line.",
+  "If the answer has no numbers, dates, or list, do not write the ---visual--- line at all.",
 ].map((r) => `- ${r}`).join("\n");
 out = swap(
   out,
@@ -65,7 +65,7 @@ const clean = out.replaceAll("\u2014", " - ");
 for (const bad of ["FeeCard(...)", "Choose components", "\u2014", "FIRST line", "children/items"]) {
   if (clean.includes(bad)) throw new Error(`export: forbidden text remains: ${bad}`);
 }
-for (const name of ["FeeCard", "DataTable", "PieChart", "BarChart", "A visual is optional"]) {
+for (const name of ["FeeCard", "DataTable", "PieChart", "BarChart", "Add one visual to most factual answers"]) {
   if (!clean.includes(name)) throw new Error(`export: missing required text: ${name}`);
 }
 

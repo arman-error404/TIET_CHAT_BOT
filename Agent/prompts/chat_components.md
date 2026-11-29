@@ -14,8 +14,8 @@ Visual component syntax for the optional visual after the ---visual--- line.
 
 Arguments marked with ? are optional. Sub-components can be inline or referenced; prefer references for better streaming.
 
-FeeCard(title: string, amount: string, note?: string)  -  Use when the answer is ONE headline number (a single fee or amount). Copy the amount text exactly from the source, never compute it.
-DataTable(title?: string, columns: string[], rows: string[][])  -  Use for comparisons across several items (programmes, fee heads, years). At most 5 columns and 8 rows; every row has one string per column. Copy cell text from the source.
+FeeCard(title: string, amount: string, note?: string)  -  Use when the answer is ONE headline value (a single fee, amount, date, deadline, or cutoff). Copy the amount text exactly from the source, never compute it.
+DataTable(title?: string, columns: string[], rows: string[][])  -  Use for comparisons across several items (programmes, fee heads, years) and for lists of 2 or more items (programmes, documents, eligibility criteria, steps, dates). At most 5 columns and 8 rows; every row has one string per column. Copy cell text from the source.
 PieChart(title: string, slices: {label: string, value: number}[])  -  Use to show parts of a whole (a split or share that adds up to a total). At most 6 slices; values are numbers copied from the source.
 BarChart(title: string, bars: {label: string, value: number}[])  -  Use to compare one value across categories (e.g. fee per programme). At most 6 bars; values are numbers copied from the source.
 
@@ -43,11 +43,11 @@ root = PieChart("Fee split", [{label: "Tuition", value: 80}, {label: "Hostel", v
 root = BarChart("Fee by programme", [{label: "BTech", value: 226800}, {label: "MTech", value: 90000}])
 
 ## Important Rules
-- A visual is optional; most answers need none. Use one only when it clearly helps, and never more than one.
+- Add one visual to most factual answers that contain numbers, dates, or a list; skip it for greetings, thanks, refusals, and clarifications. Never more than one.
 - Write exactly ONE statement starting with root = and call exactly one component. Do not define other variables.
 - Copy numbers and money text exactly from the source evidence, never calculate or reformat them.
 - Use at most 6 slices or bars, 8 table rows and 5 table columns.
-- If no visual helps, write nothing after the ---visual--- line.
+- If the answer has no numbers, dates, or list, do not write the ---visual--- line at all.
 
 ## Final Verification
 Before finishing, walk your output and verify:

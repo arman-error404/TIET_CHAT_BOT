@@ -17,7 +17,7 @@ export const MAX_COLUMNS = 5;
 export const feeCardSchema = {
   name: "FeeCard",
   description:
-    "Use when the answer is ONE headline number (a single fee or amount). Copy the amount text exactly from the source, never compute it.",
+    "Use when the answer is ONE headline value (a single fee, amount, date, deadline, or cutoff). Copy the amount text exactly from the source, never compute it.",
   props: z.object({
     title: z.string().describe("What the amount is for, e.g. 'BTech tuition fee'"),
     amount: z.string().describe("Amount text copied from the source, e.g. 'Rs 2,26,800 per semester'"),
@@ -29,7 +29,7 @@ export const feeCardSchema = {
 export const dataTableSchema = {
   name: "DataTable",
   description:
-    `Use for comparisons across several items (programmes, fee heads, years). At most ${MAX_COLUMNS} columns and ${MAX_ROWS} rows; every row has one string per column. Copy cell text from the source.`,
+    `Use for comparisons across several items (programmes, fee heads, years) and for lists of 2 or more items (programmes, documents, eligibility criteria, steps, dates). At most ${MAX_COLUMNS} columns and ${MAX_ROWS} rows; every row has one string per column. Copy cell text from the source.`,
   props: z.object({
     title: z.string().optional().describe("Optional table heading"),
     columns: z.array(z.string()).max(MAX_COLUMNS).describe(`Column headers, at most ${MAX_COLUMNS}`),
