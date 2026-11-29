@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "export:visual-prompt": "tsx scripts/export-visual-prompt.mjs"
   },
   "dependencies": {
     "@openuidev/react-lang": "^1.2.0",
