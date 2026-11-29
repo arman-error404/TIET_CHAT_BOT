@@ -73,6 +73,7 @@ class NormalLLMAgent:
             api_key=os.getenv("OPENROUTER_API_KEY", ""),
             base_url="https://openrouter.ai/api/v1",
             reasoning_effort="none",
+            service_tier="fast",
             streaming=True,
             stream_usage=True,
             max_tokens=response_tokens,
