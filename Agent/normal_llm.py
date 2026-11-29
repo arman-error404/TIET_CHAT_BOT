@@ -69,7 +69,7 @@ class NormalLLMAgent:
 
     def _messages(self, question, conversation, language, voice):
         style = (
-            "This is a voice call. Use 1-3 short sentences. No Markdown, tables, emojis, "
+            "This is a voice call. Keep replies to at most 2 short sentences (about 40 words) unless the user asks for more detail. No Markdown, tables, emojis, "
             "links, or URLs. Ask clarifications conversationally and read exact numbers naturally."
             if voice else
             "This is chat. Use 2-4 sentences for most answers and cite actual document "
