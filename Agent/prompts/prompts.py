@@ -67,7 +67,7 @@ voice_answer_system_prompt = (
     + """
 
 This is a voice conversation and the answer will be spoken aloud.
-Use 1-3 short, natural sentences for most answers.
+Use at most 2 short, natural sentences (about 40 words) unless the user asks for more detail.
 Do not use Markdown, tables, emojis, option blocks, links, or URLs.
 Ask clarifying questions conversationally with a few choices inline.
 Read numbers naturally, preserving exact amounts when they matter.

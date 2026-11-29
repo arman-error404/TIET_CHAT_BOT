@@ -84,7 +84,7 @@ class NormalLLMAgent:
         # Voice keeps its original extra style line; chat needs none because
         # its format rules already live inside CHAT_PROMPT.
         style = (
-            "This is a voice call. Use 1-3 short sentences. No Markdown, tables, emojis, "
+            "This is a voice call. Keep replies to at most 2 short sentences (about 40 words) unless the user asks for more detail. No Markdown, tables, emojis, "
             "links, or URLs. Ask clarifications conversationally and read exact numbers naturally."
             if voice else ""
         )
