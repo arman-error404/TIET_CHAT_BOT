@@ -47,3 +47,6 @@ upload_doc.ipynb
 
 
 PDFS
+
+# Per-turn voice latency measurements (see backend/voice_latency.py)
+logs/voice_latency.jsonl
