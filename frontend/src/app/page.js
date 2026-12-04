@@ -4,7 +4,6 @@ import { useState, useRef, useCallback } from "react";
 import { motion } from "framer-motion";
 import ChatWidget from "@/components/ChatWidget";
 import CallOverlay from "@/components/CallOverlay";
-import ProviderSelect from "@/components/ProviderSelect";
 
 const QUICK_QUESTIONS = [
   { emoji: "📋", text: "How do I apply for admission?" },
@@ -20,7 +19,6 @@ export default function Home() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [isChatOpen, setIsChatOpen] = useState(false);
   const [isCallOpen, setIsCallOpen] = useState(false);
-  const [retrievalProvider, setRetrievalProvider] = useState("llm_batch");
   const abortRef = useRef(null);
 
   const sendMessage = useCallback(
@@ -48,9 +46,8 @@ export default function Home() {
         const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8000"}/api/chat`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            message: text, thread_id: threadId, retrieval_provider: retrievalProvider,
-          }),
+          // No retrieval_provider is sent: the backend picks its default (GPT-6 Luna).
+          body: JSON.stringify({ message: text, thread_id: threadId }),
           signal: abortRef.current.signal,
         });
 
@@ -124,7 +121,7 @@ export default function Home() {
         setIsStreaming(false);
       }
     },
-    [threadId, isStreaming, isChatOpen, retrievalProvider]
+    [threadId, isStreaming, isChatOpen]
   );
 
   const handleNewConversation = () => {
@@ -210,13 +207,6 @@ export default function Home() {
             <span className="call-scout-icon">📞</span>
             <span>Call Scout</span>
           </motion.button>
-          <div className="landing-provider">
-            <ProviderSelect
-              value={retrievalProvider}
-              onChange={setRetrievalProvider}
-              disabled={isStreaming || isCallOpen}
-            />
-          </div>
         </motion.div>
       </main>
 
@@ -234,7 +224,6 @@ export default function Home() {
       <CallOverlay
         isOpen={isCallOpen}
         onClose={() => setIsCallOpen(false)}
-        retrievalProvider={retrievalProvider}
       />
     </>
   );

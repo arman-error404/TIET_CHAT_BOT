@@ -13,7 +13,7 @@ from backend.voice_transport import BrowserVoiceTransport
 sarvam_client = AsyncSarvamAI(api_subscription_key=os.getenv("SARVAM_API_KEY", ""))
 
 
-async def voice_pipeline(websocket, voice_agent, retrieval_provider="decisions"):
+async def voice_pipeline(websocket, voice_agent, retrieval_provider="llm_batch"):
     transport = BrowserVoiceTransport(websocket)
     await websocket.accept()
     await run_voice_session(
