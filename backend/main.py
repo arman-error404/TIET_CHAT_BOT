@@ -115,7 +115,8 @@ app.add_middleware(
 class ChatRequest(BaseModel):
     message: str
     thread_id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    retrieval_provider: Literal["decisions", "jev", "llm_batch"] = "decisions"
+    # "llm_batch" = GPT-6 Luna reads PageIndex itself; the web UI relies on this default.
+    retrieval_provider: Literal["decisions", "jev", "llm_batch"] = "llm_batch"
 
 
 class TTSRequest(BaseModel):
@@ -321,7 +322,7 @@ async def text_to_speech(req: TTSRequest):
 @app.websocket("/api/voice/ws")
 async def voice_websocket_endpoint(
     websocket: WebSocket,
-    retrieval_provider: Literal["decisions", "jev", "llm_batch"] = "decisions",
+    retrieval_provider: Literal["decisions", "jev", "llm_batch"] = "llm_batch",
 ):
     from backend.voice_pipeline import voice_pipeline
     await voice_pipeline(websocket, voice_agent_instance, retrieval_provider)

@@ -28,7 +28,7 @@ def configured_ms(name, default, minimum=1, maximum=10000):
 
 
 async def run_voice_session(
-    transport: VoiceTransport, voice_agent, sarvam_client, retrieval_provider="decisions",
+    transport: VoiceTransport, voice_agent, sarvam_client, retrieval_provider="llm_batch",
     *, classifier_factory=VoiceInterruptionClassifier, activity_factory=VoiceActivity,
 ):
     """Retain the current response until an overlapping utterance takes a turn."""

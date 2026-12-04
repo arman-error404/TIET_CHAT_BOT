@@ -22,7 +22,7 @@ def events(response):
 
 
 class AgentEndpointTests(unittest.TestCase):
-    def test_chat_and_voice_default_to_decisions_and_allow_all_providers(self):
+    def test_chat_and_voice_default_to_luna_and_allow_all_providers(self):
         for endpoint in ("/api/chat", "/api/chat/voice"):
             for provider in (None, "decisions", "jev", "llm_batch"):
                 with self.subTest(endpoint=endpoint, provider=provider):
@@ -37,7 +37,7 @@ class AgentEndpointTests(unittest.TestCase):
                         response = TestClient(main.app).post(endpoint, json=body)
                     self.assertEqual(response.status_code, 200)
                     agent.stream.assert_called_once_with("Hello", config={"configurable": {
-                        "thread_id": "selection", "retrieval_provider": provider or "decisions",
+                        "thread_id": "selection", "retrieval_provider": provider or "llm_batch",
                     }})
 
     def test_invalid_chat_provider_is_rejected_before_agent_call(self):
@@ -50,7 +50,7 @@ class AgentEndpointTests(unittest.TestCase):
         agent.stream.assert_not_called()
 
     def test_voice_socket_passes_provider_before_connecting_to_speech_services(self):
-        for query, provider in (("", "decisions"), ("?retrieval_provider=jev", "jev"), ("?retrieval_provider=llm_batch", "llm_batch")):
+        for query, provider in (("", "llm_batch"), ("?retrieval_provider=jev", "jev"), ("?retrieval_provider=llm_batch", "llm_batch")):
             with self.subTest(provider=provider):
                 async def pipeline(socket, agent, selected, expected=provider):
                     self.assertEqual(selected, expected)
@@ -144,6 +144,8 @@ class AgentEndpointTests(unittest.TestCase):
                 json={
                     "message": "Hello",
                     "thread_id": "endpoint-voice",
+                    # Explicit, because this test scripts the typed "decisions" retriever.
+                    "retrieval_provider": "decisions",
                 },
             )
         self.assertEqual(events(response)[-1]["full_content"], "Grounded answer.")
