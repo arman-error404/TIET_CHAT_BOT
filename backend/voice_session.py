@@ -5,6 +5,7 @@ import base64
 import logging
 import os
 import socket
+import time
 import uuid
 
 from fastapi import WebSocketDisconnect
@@ -14,6 +15,7 @@ from sarvamai.types.realtime_end import RealtimeEnd
 from backend.voice_activity import CHECK_INS, VoiceActivity
 from backend.voice_interruption import VoiceInterruptionClassifier
 from backend.voice_language import VoiceLanguage
+from backend.voice_latency import TurnLatency, finish_turn, latency_logging_enabled
 from backend.voice_response import PROTOCOL_VERSION, VoiceResponse, synthesize_response
 from backend.voice_transport import VoiceTransport
 
@@ -65,6 +67,22 @@ async def run_voice_session(
     activity = activity_factory()
     thread_id = str(uuid.uuid4())
 
+    # --- Per-turn latency logging (see backend/voice_latency.py for the full picture) ---
+    # VOICE_LATENCY_LOG=false turns this off; the marks below then become no-ops.
+    latency_enabled = latency_logging_enabled()
+    # Random id for this call. Deliberately NOT thread_id (phone calls derive that from the
+    # Twilio call SID) so latency logs can never be linked back to a caller.
+    latency_session_id = uuid.uuid4().hex[:12]
+    # "twilio" calls use 8 kHz mu-law audio; the browser uses 16 kHz linear16.
+    latency_transport = getattr(transport, "transport_name", None) or (
+        "twilio" if transport.audio_format.encoding == "mulaw" else "browser"
+    )
+    turn_counter = 0
+    # perf_counter() of the latest Sarvam VAD "speech end" event / final transcript event.
+    # Captured the instant each event is received, before any other work happens.
+    vad_end_at = None
+    transcript_final_at = None
+
     def owns(owner):
         return response is owner and not owner.cancelled
 
@@ -93,6 +111,8 @@ async def run_voice_session(
             return
         owner = response
         owner.cancelled = True
+        # If this turn's audio had not finished, the user cut Scout off: log it as interrupted.
+        finish_turn(getattr(owner, "latency", None), "interrupted")
         # Announce discard before waiting for provider cleanup.
         await emit("response_cancelled", owner)
         await owner.cancel()
@@ -132,7 +152,8 @@ async def run_voice_session(
         if response and owns(response):
             grace_task = launch(pause_after_grace(uid, response))
 
-    async def start_response(text, response_language, *, accepted=False, check_in=False, accepted_uid=None):
+    async def start_response(text, response_language, *, accepted=False, check_in=False, accepted_uid=None,
+                             latency=None):
         nonlocal response, response_counter
         async with response_lock:
             if not accepted and not activity.idle:
@@ -146,6 +167,7 @@ async def run_voice_session(
                 return
             response_counter += 1
             owner = VoiceResponse(response_counter, response_language)
+            owner.latency = latency  # lets voice_response.py drop the "first TTS request" mark
             response = owner
             activity.response_pending = True
             activity.touch()
@@ -158,14 +180,25 @@ async def run_voice_session(
         async def scoped_json(message):
             if owns(owner):
                 if message["type"] == "tts_done":
+                    # Latency mark (6): TTS finished and every audio chunk was already handed over.
+                    if latency is not None:
+                        latency.mark("turn_done")
                     activity.response_pending = False
                     if not owner.audio_sent:
                         activity.playback_active = False
                     activity.touch()
                 await transport.send_event(message)
+                if message["type"] == "tts_done":
+                    # Write the record only after the last audio/event has gone out.
+                    finish_turn(latency, "completed")
 
         async def scoped_bytes(packet):
             if owns(owner):
+                # Latency mark (5): first audio chunk handed to the transport (browser WebSocket
+                # or Twilio media frames). Only the first call per turn is kept. Marked just
+                # BEFORE the send so Twilio's own pacing/backpressure waits are not counted.
+                if latency is not None:
+                    latency.mark("first_audio_out")
                 await transport.send_audio(packet)
 
         def on_audio(_owner):
@@ -190,8 +223,13 @@ async def run_voice_session(
                     if not owns(owner):
                         return
                     activity.touch()
+                    if event.get("type") == "tool_call" and latency is not None:
+                        latency.note_tool_call(event)  # the agent read documents this turn
                     if event.get("type") == "token":
                         content = event.get("content", "")
+                        # Latency mark (3): first streamed text token from the agent.
+                        if content and latency is not None:
+                            latency.mark("agent_first_token")
                         owner.generated_text = (owner.generated_text + content)[-6000:]
                         await emit("agent_token", owner, content=content)
                         await owner.put_text(content)
@@ -220,6 +258,7 @@ async def run_voice_session(
                 logger.debug("Voice boundary failure: %s", type(error).__name__)
                 if owns(owner):
                     owner.cancelled = True
+                    finish_turn(latency, "error")
                     await emit("response_cancelled", owner)
                     activity.answering = False
                     activity.response_pending = False
@@ -233,6 +272,7 @@ async def run_voice_session(
 
     async def accept_turn(text, detected, confidence):
         nonlocal last_user_text, fragments, overlap_response_id, utterance_open
+        nonlocal turn_counter, vad_end_at
         stop_timers()
         stop_task(decision_task)
         fragments = []
@@ -246,7 +286,29 @@ async def run_voice_session(
         last_user_text = text
         recent_history.append({"role": "user", "text": text[-800:]})
         del recent_history[:-6]
-        await start_response(text, response_language, accepted=True, accepted_uid=utterance_id)
+        latency = None
+        if latency_enabled:
+            try:
+                # Latency mark (1): when did the user stop speaking?
+                #  - preferred: the Sarvam VAD "speech end" event for this utterance;
+                #  - fallback: arrival of the final transcript (marked in speech_end_source).
+                # The VAD time is ignored if it is missing, newer than the transcript, or stale.
+                final_at = transcript_final_at or time.perf_counter()
+                use_vad = vad_end_at is not None and 0 <= final_at - vad_end_at < 10
+                turn_counter += 1
+                latency = TurnLatency(
+                    session_id=latency_session_id, transport=latency_transport,
+                    turn_index=turn_counter, language=response_language,
+                    transcript_chars=len(text),
+                    speech_end=vad_end_at if use_vad else final_at,
+                    speech_end_source="vad_event" if use_vad else "final_transcript",
+                    transcript_final=final_at,
+                )
+            except Exception as error:  # noqa: BLE001 - logging must never break a turn.
+                logger.debug("voice_latency setup failed: %s", type(error).__name__)
+        vad_end_at = None  # consumed: the next turn needs its own speech-end event
+        await start_response(text, response_language, accepted=True, accepted_uid=utterance_id,
+                             latency=latency)
 
     async def classify_utterance(uid, owner, text, detected, confidence):
         nonlocal fragments, overlap_response_id, utterance_open
@@ -321,8 +383,11 @@ async def run_voice_session(
         nonlocal utterance_id, utterance_open, overlap_response_id
         nonlocal detected_language, detected_confidence
         nonlocal decision_task, ignoring_utterance
+        nonlocal vad_end_at, transcript_final_at
         try:
             async for event in stt_ws:
+                # Latency marks (1)/(2): timestamp taken the instant the event is received.
+                received_at = time.perf_counter()
                 event_type = type(event).__name__
                 if ignore_overlap:
                     # Speech that starts while Scout is audibly talking is background noise/crosstalk: drop it
@@ -343,6 +408,7 @@ async def run_voice_session(
                 if event_type == "RealtimeTranscriptPartial":
                     await emit("partial_transcript", text=getattr(event, "text", ""), utterance_id=utterance_id)
                 elif event_type == "RealtimeVadSpeechStart":
+                    vad_end_at = None  # a new utterance began: forget the previous speech end
                     utterance_id += 1
                     utterance_open = True
                     stop_task(decision_task)
@@ -364,11 +430,13 @@ async def run_voice_session(
                     if not enabled:
                         await cancel_response()
                 elif event_type == "RealtimeVadSpeechEnd":
+                    vad_end_at = received_at
                     activity.user_speaking = False
                     activity.awaiting_transcript = True
                     await emit("vad_speech_end", response, utterance_id=utterance_id)
                     schedule_watchdog(utterance_id)
                 elif event_type == "RealtimeTranscriptFinal":
+                    transcript_final_at = received_at
                     transcript = getattr(event, "text", "").strip()
                     activity.user_speaking = False
                     activity.awaiting_transcript = False

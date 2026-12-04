@@ -20,6 +20,9 @@ from backend.voice_activity import CHECK_INS, VoiceActivity
 from backend.voice_interruption import InterruptionDecision, VoiceInterruptionClassifier
 from backend.voice_response import VoiceResponse, pcm16_to_wav
 
+# Keep these session tests from appending fake turns to the real logs/voice_latency.jsonl.
+os.environ.setdefault("VOICE_LATENCY_LOG", "false")
+
 
 class FakeConnection:
     def __init__(self, socket):

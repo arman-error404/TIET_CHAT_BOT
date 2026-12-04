@@ -42,6 +42,8 @@ class VoiceResponse:
     generated_text: str = ""
     audio_sent: bool = False
     playback_complete: bool = False
+    # Optional per-turn stopwatch (backend/voice_latency.py). None for check-ins / no logging.
+    latency: object = None
 
     def __post_init__(self):
         self.playable.set()
@@ -87,6 +89,9 @@ async def synthesize_response(response, client, send_json, send_audio, on_audio,
         async def convert(text):
             await response.playable.wait()
             if not response.cancelled:
+                # Latency mark (4): first sentence is being handed to Sarvam TTS.
+                if response.latency is not None:
+                    response.latency.mark("tts_first_request")
                 await tts.convert(text)
 
         async def sender():
