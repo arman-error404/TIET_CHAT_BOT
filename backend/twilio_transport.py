@@ -18,6 +18,7 @@ MAX_AUDIO_PACKET_BYTES = 80000  # Ten seconds retained at most per provider pack
 
 class TwilioVoiceTransport:
     audio_format = PHONE_AUDIO
+    transport_name = "twilio"  # label used by voice latency logging
 
     def __init__(self, websocket, admission):
         self.websocket = websocket

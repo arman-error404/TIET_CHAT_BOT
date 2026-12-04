@@ -45,6 +45,7 @@ class VoiceTransport(Protocol):
 
 class BrowserVoiceTransport:
     audio_format = BROWSER_AUDIO
+    transport_name = "browser"  # label used by voice latency logging
 
     def __init__(self, websocket):
         self.websocket = websocket
