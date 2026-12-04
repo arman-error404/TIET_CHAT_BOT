@@ -57,8 +57,9 @@ LOG_PATH = Path(__file__).resolve().parent.parent / "logs" / "voice_latency.json
 _write_lock = threading.Lock()
 
 # The Sarvam VAD endpointing setting used by voice_session (silence_duration_ms="500").
-# Recorded for reference only: the VAD "speech end" event fires after this much silence,
-# so the caller's real "stopped talking" moment is roughly this much EARLIER than speech_end.
+# Recorded for reference only: the VAD "speech end" event is expected to fire only after this
+# much silence, so the caller's real "stopped talking" moment is probably up to this much EARLIER
+# than speech_end (not verified against Sarvam's actual event timing).
 VAD_SILENCE_MS = 500
 
 # Marks a TurnLatency accepts. Each is stored once (the FIRST call wins).
