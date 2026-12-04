@@ -34,6 +34,8 @@ if str(PROJECT_ROOT) not in sys.path:
 # Provider configuration must be loaded before importing the agent.
 from Agent.graph import Agent
 from Agent.prompts.prompts import voice_assistant_system_prompt
+from backend.exotel_routes import configure_exotel
+from backend.exotel_routes import router as exotel_router
 from backend.twilio_routes import configure_telephony
 from backend.twilio_routes import router as telephony_router
 
@@ -75,12 +77,15 @@ async def lifespan(app: FastAPI):
 
     try:
         configure_telephony(app, voice_agent_instance, sarvam_key)
+        configure_exotel(app, voice_agent_instance, sarvam_key)
         yield
     finally:
         print("[SHUTDOWN] Cleaning up...")
         try:
             if getattr(app.state, "telephony", None) is not None:
                 await app.state.telephony.aclose()
+            if getattr(app.state, "exotel", None) is not None:
+                await app.state.exotel.aclose()
             await agent_instance.aclose()
             await voice_agent_instance.aclose()
         finally:
@@ -98,6 +103,7 @@ app = FastAPI(
     lifespan=lifespan,
 )
 app.include_router(telephony_router)
+app.include_router(exotel_router)
 
 # CORS — allow all origins (public chatbot API)
 app.add_middleware(

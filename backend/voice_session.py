@@ -33,6 +33,9 @@ async def run_voice_session(
 ):
     """Retain the current response until an overlapping utterance takes a turn."""
     enabled = os.getenv("VOICE_INTERRUPTION_ENABLED", "false").lower() in {"true", "1", "yes"}
+    # Demo/noisy-venue mode: VOICE_INTERRUPTION_MODE=off means Scout is never interrupted.
+    # Any speech that overlaps Scout's playback is dropped (no cancel, no classifier, no new turn).
+    ignore_overlap = os.getenv("VOICE_INTERRUPTION_MODE", "").strip().lower() in {"off", "none", "never"}
     speculative_pause = os.getenv("VOICE_INTERRUPTION_SPECULATIVE_PAUSE", "false").lower() in {"true", "1", "yes"}
     grace = configured_ms("VOICE_INTERRUPTION_GRACE_MS", 350, minimum=0, maximum=2000)
     timeout = configured_ms("VOICE_INTERRUPTION_TIMEOUT_MS", 4000, maximum=5000)
@@ -50,6 +53,7 @@ async def run_voice_session(
     utterance_id = 0
     utterance_open = False
     overlap_response_id = None
+    ignoring_utterance = False  # True while the user's current utterance is being dropped (ignore_overlap mode)
     fragments = []
     detected_language = None
     detected_confidence = None
@@ -316,10 +320,24 @@ async def run_voice_session(
     async def handle_stt_events():
         nonlocal utterance_id, utterance_open, overlap_response_id
         nonlocal detected_language, detected_confidence
-        nonlocal decision_task
+        nonlocal decision_task, ignoring_utterance
         try:
             async for event in stt_ws:
                 event_type = type(event).__name__
+                if ignore_overlap:
+                    # Speech that starts while Scout is audibly talking is background noise/crosstalk: drop it
+                    # and every later event (partials, speech end, final transcript) that belongs to it.
+                    if event_type == "RealtimeVadSpeechStart":
+                        ignoring_utterance = bool(
+                            response and owns(response) and (activity.playback_active or activity.playback_paused)
+                        )
+                    if ignoring_utterance and event_type in {
+                        "RealtimeVadSpeechStart", "RealtimeVadSpeechEnd",
+                        "RealtimeTranscriptPartial", "RealtimeTranscriptFinal",
+                    }:
+                        if event_type == "RealtimeTranscriptFinal":
+                            ignoring_utterance = False  # the dropped utterance is fully consumed
+                        continue
                 if event_type.startswith(("RealtimeTranscript", "RealtimeVad")):
                     activity.touch()
                 if event_type == "RealtimeTranscriptPartial":
